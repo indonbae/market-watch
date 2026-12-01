@@ -36,7 +36,7 @@ st.set_page_config(page_title="Market Indices", page_icon="📈", layout="wide")
 
 
 def current_palette() -> dict:
-    return PALETTES[st.session_state.get("theme_mode", "Light")]
+    return PALETTES[st.session_state.get("theme_mode", "Dark")]
 
 
 def apply_theme():
@@ -256,9 +256,15 @@ def history_section(selected: list, ma_windows: list):
 
 
 # ---------- Layout ----------
+# Theme is remembered in the page URL (?theme=dark / ?theme=light), so a refresh keeps it.
+if "theme_mode" not in st.session_state:
+    url_theme = str(st.query_params.get("theme", "dark")).lower()
+    st.session_state["theme_mode"] = "Light" if url_theme == "light" else "Dark"
+
 with st.sidebar:
     st.header("Settings")
     st.radio("Theme", ["Light", "Dark"], horizontal=True, key="theme_mode")
+    st.query_params["theme"] = st.session_state["theme_mode"].lower()
     selected = st.multiselect(
         "Indices", list(INDICES), default=DEFAULT_SELECTION
     )
