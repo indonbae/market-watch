@@ -1,5 +1,6 @@
 import datetime as dt
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 import yfinance as yf
@@ -20,6 +21,34 @@ PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
 PERIOD_OPTIONS = ["1M", "3M", "6M", "YTD", "TTM (1Y)", "3Y", "5Y", "Custom"]
 
 st.set_page_config(page_title="Market Indices", page_icon="📈", layout="wide")
+
+
+def line_zoom(df: pd.DataFrame, height: int):
+    """Line chart whose y-axis fits the data instead of starting at zero."""
+    data = df.copy()
+    data.index.name = "Date"
+    data = (
+        data.reset_index()
+        .melt("Date", var_name="Series", value_name="Value")
+        .dropna()
+    )
+    multi = data["Series"].nunique() > 1
+    chart = (
+        alt.Chart(data)
+        .mark_line()
+        .encode(
+            x=alt.X("Date:T", title=None),
+            y=alt.Y("Value:Q", title=None, scale=alt.Scale(zero=False)),
+            color=alt.Color(
+                "Series:N",
+                title=None,
+                legend=alt.Legend(orientation="bottom") if multi else None,
+            ),
+            tooltip=["Date:T", "Series:N", alt.Tooltip("Value:Q", format=",.2f")],
+        )
+        .properties(height=height)
+    )
+    st.altair_chart(chart, use_container_width=True)
 
 
 # ---------- Live quotes ----------
@@ -64,7 +93,7 @@ def live_dashboard(names: tuple):
                     delta_color="inverse" if "VIX" in name else "normal",
                 )
                 if isinstance(q["series"], pd.Series) and not q["series"].empty:
-                    st.line_chart(q["series"], height=100)
+                    line_zoom(q["series"].to_frame("Price"), 100)
     st.caption(
         f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{REFRESH_SECONDS}s · data via Yahoo Finance, may be delayed ~15 min"
@@ -138,7 +167,7 @@ def history_section(selected: list, ma_windows: list):
     # Comparison chart, rebased to 0% at the start
     st.markdown("**Comparison (% change since start of period)**")
     rebased = (view / view.bfill().iloc[0] - 1) * 100
-    st.line_chart(rebased, height=350)
+    line_zoom(rebased, 350)
 
     # Individual charts with optional moving averages
     st.markdown("**Index levels**" + (" with moving averages" if ma_windows else ""))
@@ -152,7 +181,7 @@ def history_section(selected: list, ma_windows: list):
         chart = chart.loc[start:end]
         with (left if i % 2 == 0 else right):
             st.caption(name)
-            st.line_chart(chart, height=240)
+            line_zoom(chart, 240)
 
 
 # ---------- Layout ----------
