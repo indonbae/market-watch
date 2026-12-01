@@ -8,13 +8,16 @@ import yfinance as yf
 INDICES = {
     "Dow Jones": "^DJI",
     "NASDAQ Composite": "^IXIC",
+    "NASDAQ 100": "^NDX",
     "S&P 500": "^GSPC",
     "S&P/TSX Composite": "^GSPTSE",
     "S&P/TSX Venture": "^SPCDNX",
     "Russell 2000": "^RUT",
     "VIX (Volatility)": "^VIX",
 }
-DEFAULT_SELECTION = ["Dow Jones", "NASDAQ Composite", "S&P 500", "S&P/TSX Composite"]
+DEFAULT_SELECTION = [
+    "Dow Jones", "NASDAQ Composite", "NASDAQ 100", "S&P 500", "S&P/TSX Composite"
+]
 REFRESH_SECONDS = 60
 
 PALETTES = {
@@ -27,7 +30,7 @@ PALETTES = {
         "grid": "#2c303c", "border": "#3a3f4e", "input": "#262a36", "scheme": "dark",
     },
 }
-SERIES_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#e74c3c", "#9b59b6", "#1abc9c", "#e67e22"]
+SERIES_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#e74c3c", "#9b59b6", "#1abc9c", "#e67e22", "#f06292"]
 
 PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
 PERIOD_OPTIONS = ["1M", "3M", "6M", "YTD", "TTM (1Y)", "3Y", "5Y", "Custom"]
