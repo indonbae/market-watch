@@ -17,14 +17,66 @@ INDICES = {
 DEFAULT_SELECTION = ["Dow Jones", "NASDAQ Composite", "S&P 500", "S&P/TSX Composite"]
 REFRESH_SECONDS = 60
 
+PALETTES = {
+    "Light": {
+        "bg": "#ffffff", "sidebar": "#f0f2f6", "text": "#262730", "muted": "#6b7280",
+        "grid": "#e3e6ec", "border": "#cfd3db", "input": "#ffffff", "scheme": "light",
+    },
+    "Dark": {
+        "bg": "#0e1117", "sidebar": "#1a1d26", "text": "#fafafa", "muted": "#a3a8b8",
+        "grid": "#2c303c", "border": "#3a3f4e", "input": "#262a36", "scheme": "dark",
+    },
+}
+SERIES_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#e74c3c", "#9b59b6", "#1abc9c", "#e67e22"]
+
 PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
 PERIOD_OPTIONS = ["1M", "3M", "6M", "YTD", "TTM (1Y)", "3Y", "5Y", "Custom"]
 
 st.set_page_config(page_title="Market Indices", page_icon="📈", layout="wide")
 
 
+def current_palette() -> dict:
+    return PALETTES[st.session_state.get("theme_mode", "Light")]
+
+
+def apply_theme():
+    """Restyle the page for the chosen Light/Dark mode."""
+    p = current_palette()
+    st.markdown(
+        f"""
+<style>
+:root, .stApp {{ color-scheme: {p['scheme']}; }}
+.stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {{
+    background-color: {p['bg']}; color: {p['text']};
+}}
+[data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child {{
+    background-color: {p['sidebar']};
+}}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp p, .stApp label, .stApp li,
+[data-testid="stMetricLabel"], [data-testid="stMetricValue"] {{
+    color: {p['text']};
+}}
+.stApp [data-testid="stCaptionContainer"] p {{ color: {p['muted']}; }}
+.stApp hr {{ border-color: {p['border']}; }}
+div[data-baseweb="select"] > div, div[data-baseweb="input"] > div,
+div[data-baseweb="base-input"] {{
+    background-color: {p['input']}; border-color: {p['border']}; color: {p['text']};
+}}
+.stApp input {{ color: {p['text']} !important; -webkit-text-fill-color: {p['text']}; }}
+div[data-baseweb="popover"] ul, div[data-baseweb="popover"] li,
+div[data-baseweb="menu"], div[data-baseweb="calendar"] {{
+    background-color: {p['input']}; color: {p['text']};
+}}
+div[data-baseweb="calendar"] * {{ color: {p['text']}; }}
+</style>
+""",
+        unsafe_allow_html=True,
+    )
+
+
 def line_zoom(df: pd.DataFrame, height: int):
     """Line chart whose y-axis fits the data instead of starting at zero."""
+    p = current_palette()
     data = df.copy()
     data.index.name = "Date"
     data = (
@@ -42,13 +94,21 @@ def line_zoom(df: pd.DataFrame, height: int):
             color=alt.Color(
                 "Series:N",
                 title=None,
+                scale=alt.Scale(range=SERIES_COLORS),
                 legend=alt.Legend(orient="bottom") if multi else None,
             ),
             tooltip=["Date:T", "Series:N", alt.Tooltip("Value:Q", format=",.2f")],
         )
         .properties(height=height)
+        .configure(background=p["bg"])
+        .configure_axis(
+            labelColor=p["muted"], gridColor=p["grid"],
+            domainColor=p["grid"], tickColor=p["grid"],
+        )
+        .configure_legend(labelColor=p["text"])
+        .configure_view(strokeWidth=0)
     )
-    st.altair_chart(chart, use_container_width=True)
+    st.altair_chart(chart, use_container_width=True, theme=None)
 
 
 # ---------- Live quotes ----------
@@ -76,6 +136,17 @@ def fetch_quotes(names: tuple):
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_dashboard(names: tuple):
     quotes, fetched_at = fetch_quotes(names)
+
+    # Show the trading day the quotes belong to (the last session if the market is closed)
+    dates = [
+        q["series"].index.max().date()
+        for q in quotes.values()
+        if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty
+    ]
+    trade_date = max(dates) if dates else dt.date.today()
+    st.subheader(f"{trade_date:%A}, {trade_date:%B} {trade_date.day}, {trade_date.year}")
+    st.caption("Daily change is measured against the previous close.")
+
     items = list(quotes.items())
     for start in range(0, len(items), 4):
         cols = st.columns(4)
@@ -187,6 +258,7 @@ def history_section(selected: list, ma_windows: list):
 # ---------- Layout ----------
 with st.sidebar:
     st.header("Settings")
+    st.radio("Theme", ["Light", "Dark"], horizontal=True, key="theme_mode")
     selected = st.multiselect(
         "Indices", list(INDICES), default=DEFAULT_SELECTION
     )
@@ -194,6 +266,7 @@ with st.sidebar:
         "Moving averages (days)", [20, 50, 100, 200], default=[50, 200]
     )
 
+apply_theme()
 selected = [n for n in INDICES if n in selected]  # keep the fixed order above
 st.title("📈 Major Market Indices")
 if not selected:
