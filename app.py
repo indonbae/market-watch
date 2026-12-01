@@ -42,7 +42,7 @@ def line_zoom(df: pd.DataFrame, height: int):
             color=alt.Color(
                 "Series:N",
                 title=None,
-                legend=alt.Legend(orientation="bottom") if multi else None,
+                legend=alt.Legend(orient="bottom") if multi else None,
             ),
             tooltip=["Date:T", "Series:N", alt.Tooltip("Value:Q", format=",.2f")],
         )
