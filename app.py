@@ -176,10 +176,13 @@ def live_dashboard(names: tuple):
 
 # ---------- Historical data ----------
 @st.cache_data(ttl=3600)
-def fetch_history_full() -> pd.DataFrame:
-    """Full daily close history for every index (sliced later by the UI)."""
+def fetch_history_full(indices: tuple) -> pd.DataFrame:
+    """Full daily close history for every index (sliced later by the UI).
+
+    The index list is passed in so the cache refreshes whenever INDICES changes.
+    """
     frames = {}
-    for name, symbol in INDICES.items():
+    for name, symbol in indices:
         try:
             s = yf.Ticker(symbol).history(period="max", interval="1d")["Close"]
             s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
@@ -198,8 +201,8 @@ def period_start(label: str, end: pd.Timestamp) -> pd.Timestamp:
 
 
 def history_section(selected: list, ma_windows: list):
-    st.subheader("Historical performance")
-    full = fetch_history_full()
+    st.subheader("Historical Performance")
+    full = fetch_history_full(tuple(INDICES.items()))
     if full.empty:
         st.warning("Historical data is unavailable right now.")
         return
