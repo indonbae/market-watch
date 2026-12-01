@@ -6,15 +6,15 @@ import streamlit as st
 import yfinance as yf
 
 INDICES = {
-    "S&P 500": "^GSPC",
     "Dow Jones": "^DJI",
     "NASDAQ Composite": "^IXIC",
+    "S&P 500": "^GSPC",
     "S&P/TSX Composite": "^GSPTSE",
+    "S&P/TSX Venture": "^SPCDNX",
     "Russell 2000": "^RUT",
     "VIX (Volatility)": "^VIX",
-    "S&P/TSX Venture": "^SPCDNX",
 }
-DEFAULT_SELECTION = ["S&P 500", "Dow Jones", "NASDAQ Composite", "S&P/TSX Composite"]
+DEFAULT_SELECTION = ["Dow Jones", "NASDAQ Composite", "S&P 500", "S&P/TSX Composite"]
 REFRESH_SECONDS = 60
 
 PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
@@ -194,6 +194,7 @@ with st.sidebar:
         "Moving averages (days)", [20, 50, 100, 200], default=[50, 200]
     )
 
+selected = [n for n in INDICES if n in selected]  # keep the fixed order above
 st.title("📈 Major Market Indices")
 if not selected:
     st.info("Select at least one index in the sidebar.")
