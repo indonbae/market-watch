@@ -491,20 +491,41 @@ def edit_display_names():
     with st.form("rename_holding", clear_on_submit=True):
         st.markdown("**Display name** · cards show as “Yahoo symbol · display name”")
         c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
-        symbol = c1.selectbox("Holding (Yahoo symbol)", [i["symbol"] for i in items])
-        new_name = c2.text_input("Display name", placeholder="e.g. TDB902")
+        symbol = c1.selectbox(
+            "Holding (Yahoo symbol)",
+            [i["symbol"] for i in items],
+            index=None,  # no default, so a name can't land on the wrong holding
+            placeholder="Choose a holding",
+        )
+        new_name = c2.text_input("Display name", placeholder="e.g. TDB902 (blank = reset)")
         saved = c3.form_submit_button("Save", use_container_width=True)
+
+    # Current names, so it's easy to see where each code is
+    named = [f"{i['symbol']} → **{label_of(i)}**" for i in items if label_of(i) != i["symbol"]]
+    if named:
+        st.caption("Current display names: " + " · ".join(named))
+
     if not saved:
         return
-    new_label = new_name.strip().upper() or symbol  # blank resets to the Yahoo symbol
-    if any(label_of(i) == new_label and i["symbol"] != symbol for i in items):
-        st.error(f"Another holding is already shown as {new_label}.")
+    if not symbol:
+        st.error("Choose the holding to rename first.")
         return
+    new_label = new_name.strip().upper() or symbol  # blank resets to the Yahoo symbol
+
+    # If another holding already uses this name, move the name here and reset that one
+    moved_from = None
+    for item in items:
+        if item["symbol"] != symbol and label_of(item) == new_label:
+            item["label"] = item["symbol"]
+            moved_from = item["symbol"]
     for item in items:
         if item["symbol"] == symbol:
             item["label"] = new_label
     save_watchlist(items)
-    flash(f"{symbol} is now shown as {new_label}.")
+    flash(
+        f"{symbol} is now shown as {new_label}."
+        + (f" (Moved from {moved_from}, which is back to its Yahoo symbol.)" if moved_from else "")
+    )
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
