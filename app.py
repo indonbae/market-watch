@@ -314,12 +314,27 @@ def fetch_holding(symbol: str, asset_type: str):
 
 @st.cache_data(ttl=24 * 60 * 60)
 def fetch_name(symbol: str) -> str:
-    """Display name for a symbol (slow lookup, cached for a day)."""
+    """Display name for a symbol (slow lookup, cached for a day).
+
+    Yahoo's quote info often has no name for Canadian mutual funds
+    (0P....TO IDs), so fall back to its search results.
+    """
     try:
-        info = yf.Ticker(symbol).info
-        return info.get("shortName") or info.get("longName") or symbol
+        info = yf.Ticker(symbol).info or {}
+        name = info.get("longName") or info.get("shortName")
+        if name and name.upper() != symbol.upper():
+            return name
     except Exception:
-        return symbol
+        pass
+    try:
+        for q in yf.Search(symbol, max_results=5).quotes:
+            if str(q.get("symbol", "")).upper() == symbol.upper():
+                name = q.get("longname") or q.get("shortname")
+                if name:
+                    return name
+    except Exception:
+        pass
+    return symbol
 
 
 SEARCH_TYPES = {"Mutual fund": {"MUTUALFUND"}, "Stock": {"EQUITY", "ETF"}}
@@ -365,19 +380,35 @@ def save_watchlist(items: list):
     WATCHLIST_FILE.write_text(json.dumps(items, indent=2))
 
 
-def add_to_watchlist(raw_symbol: str, asset_type: str):
+def add_to_watchlist(raw_symbol: str, asset_type: str, display: str = ""):
     code = raw_symbol.strip().upper()
+    shown = display.strip().upper() or code
     if not code:
         st.warning("Enter a ticker symbol or fund code.")
         return
-    if any(code in (item["symbol"], label_of(item)) for item in st.session_state.watchlist):
-        st.info(f"{code} is already in your watchlist.")
+
+    # Already listed: a new "Show as" code just relabels it.
+    for item in st.session_state.watchlist:
+        if code in (item["symbol"], label_of(item)):
+            if display.strip() and shown != label_of(item):
+                old = label_of(item)
+                item["label"] = shown
+                save_watchlist(st.session_state.watchlist)
+                st.success(f"{old} is now shown as {shown}.")
+            else:
+                st.info(f"{code} is already in your watchlist.")
+            return
+    if any(shown == label_of(item) for item in st.session_state.watchlist):
+        st.info(f"Something is already shown as {shown}. Pick another 'Show as' code.")
         return
 
     # Try the code as a Yahoo symbol first, then fall back to Yahoo's search.
     symbol = code if fetch_holding(code, asset_type) is not None else None
     if symbol is None:
-        for candidate in search_symbols(code, asset_type)[:5]:
+        # A TSX listing typed without its suffix (e.g. SHOP -> SHOP.TO), then search results.
+        candidates = [] if "." in code else [f"{code}.TO"]
+        candidates += search_symbols(code, asset_type)[:5]
+        for candidate in candidates:
             if fetch_holding(candidate, asset_type) is not None:
                 symbol = candidate
                 break
@@ -393,21 +424,25 @@ def add_to_watchlist(raw_symbol: str, asset_type: str):
         st.info(f"{code} is already in your watchlist (as {symbol}).")
         return
 
-    st.session_state.watchlist.append({"symbol": symbol, "label": code, "type": asset_type})
+    st.session_state.watchlist.append({"symbol": symbol, "label": shown, "type": asset_type})
     save_watchlist(st.session_state.watchlist)
-    st.success(f"Added {code}." + (f" (Yahoo symbol: {symbol})" if symbol != code else ""))
+    st.success(f"Added {shown}." + (f" (Yahoo symbol: {symbol})" if symbol != shown else ""))
 
 
 def watchlist_controls():
     with st.form("add_holding", clear_on_submit=True):
-        c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
+        c1, c2, c3, c4 = st.columns([3, 2, 2, 1], vertical_alignment="bottom")
         symbol = c1.text_input(
-            "Ticker symbol or fund code", placeholder="e.g. AAPL, SHOP.TO, VFIAX, TDB902"
+            "Ticker symbol or fund code", placeholder="e.g. AAPL, SHOP.TO, TDB902, 0P000071W8.TO"
         )
-        asset_type = c2.selectbox("Type", ASSET_TYPES)
-        submitted = c3.form_submit_button("Add", use_container_width=True)
+        display = c2.text_input(
+            "Show as (optional)", placeholder="e.g. TDB902",
+            help="The code shown on the card and charts. Defaults to what you typed.",
+        )
+        asset_type = c3.selectbox("Type", ASSET_TYPES)
+        submitted = c4.form_submit_button("Add", use_container_width=True)
     if submitted:
-        add_to_watchlist(symbol, asset_type)
+        add_to_watchlist(symbol, asset_type, display)
 
     labels = [label_of(item) for item in st.session_state.watchlist]
     if labels:
@@ -435,15 +470,26 @@ def watchlist_cards():
             symbol, kind = item["symbol"], item["type"]
             q = fetch_holding(symbol, kind)
             with col:
-                label = f"{label_of(item)} · {fetch_name(symbol)}"
+                name = fetch_name(symbol)
+                shown = label_of(item)
+                # Yahoo symbol first, then the user's code (e.g. "0P000071W8.TO · TDB902").
+                # With no separate code, show Yahoo's name instead, unless it just repeats the ID.
+                if shown.upper() != symbol.upper():
+                    label = f"{symbol} · {shown}"
+                elif name.upper() != symbol.upper():
+                    label = f"{symbol} · {name}"
+                else:
+                    label = symbol
+                tip = f"{name} ({symbol})" if name.upper() != symbol.upper() else symbol
                 if q is None:
-                    st.metric(label, "N/A")
+                    st.metric(label, "N/A", help=tip)
                     st.caption(f"{kind} · data unavailable")
                     continue
                 st.metric(
                     label,
                     f"{q['price']:,.2f}",
                     f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
+                    help=tip,
                 )
                 st.caption(kind + (" · last month" if kind == "Mutual fund" else " · today"))
                 if isinstance(q["series"], pd.Series) and not q["series"].empty:
