@@ -205,16 +205,23 @@ def period_start(label: str, end: pd.Timestamp) -> pd.Timestamp:
     return end - pd.DateOffset(months=PERIOD_MONTHS[label])
 
 
-def history_section(selected: list, ma_windows: list):
+def history_section(selected: list, ma_windows: list, symbols: dict = None, key: str = "idx"):
+    """Historical performance for `selected` names.
+
+    `symbols` maps display name -> Yahoo symbol (defaults to INDICES); `key`
+    keeps the widgets separate when the section appears on more than one tab.
+    """
+    symbols = symbols if symbols is not None else INDICES
     st.subheader("Historical Performance")
-    full = fetch_history_full(tuple(INDICES.items()))
+    full = fetch_history_full(tuple(symbols.items()))
     if full.empty:
         st.warning("Historical data is unavailable right now.")
         return
 
     last_date = full.index.max()
     label = st.radio(
-        "Period", PERIOD_OPTIONS, horizontal=True, index=4, label_visibility="collapsed"
+        "Period", PERIOD_OPTIONS, horizontal=True, index=4,
+        label_visibility="collapsed", key=f"{key}_period",
     )
 
     if label == "Custom":
@@ -223,6 +230,7 @@ def history_section(selected: list, ma_windows: list):
             value=((last_date - pd.DateOffset(months=6)).date(), last_date.date()),
             min_value=full.index.min().date(),
             max_value=last_date.date(),
+            key=f"{key}_range",
         )
         if not isinstance(picked, (list, tuple)) or len(picked) != 2:
             st.info("Pick both a start and an end date.")
@@ -403,12 +411,26 @@ def watchlist_cards():
     )
 
 
-def watchlist_page():
+def watchlist_page(ma_windows: list):
+    # Same date heading as the indices tab: the trading day the prices belong to
+    # (today on a trading day, the last session when the market is closed).
+    dates = []
+    for item in st.session_state.watchlist:
+        q = fetch_holding(item["symbol"], item["type"])
+        if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty:
+            dates.append(q["series"].index.max().date())
+    trade_date = max(dates) if dates else dt.date.today()
+    st.subheader(f"{trade_date:%A}, {trade_date:%B} {trade_date.day}, {trade_date.year}")
     st.caption(
         "Stocks are compared with the previous close; mutual funds with the previous day's NAV."
     )
     watchlist_controls()
     watchlist_cards()
+
+    holdings = {item["symbol"]: item["symbol"] for item in st.session_state.watchlist}
+    if holdings:
+        st.divider()
+        history_section(list(holdings), ma_windows, symbols=holdings, key="watch")
 
 
 # ---------- Layout ----------
@@ -445,4 +467,4 @@ with tab_indices:
         history_section(selected, sorted(ma_windows))
 
 with tab_watchlist:
-    watchlist_page()
+    watchlist_page(sorted(ma_windows))
