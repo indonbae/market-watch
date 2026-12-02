@@ -693,7 +693,8 @@ if "page" not in st.session_state:
 if "watchlist" not in st.session_state:
     st.session_state.watchlist = load_watchlist()
 
-st.title("📈 Major Market Indices")
+# st.session_state["page"] already holds the page picked below, so the title can match it
+st.title("📈 My Watchlist" if st.session_state["page"] == "My Watchlist" else "📈 Major Market Indices")
 page = st.radio("Page", PAGES, horizontal=True, key="page", label_visibility="collapsed")
 st.query_params["page"] = "watchlist" if page == "My Watchlist" else "indices"
 
