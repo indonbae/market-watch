@@ -205,14 +205,22 @@ def period_start(label: str, end: pd.Timestamp) -> pd.Timestamp:
     return end - pd.DateOffset(months=PERIOD_MONTHS[label])
 
 
-def history_section(selected: list, ma_windows: list, symbols: dict = None, key: str = "idx"):
+def history_section(
+    selected: list, ma_windows: list, symbols: dict = None, key: str = "idx", chooser=None
+):
     """Historical performance for `selected` names.
 
     `symbols` maps display name -> Yahoo symbol (defaults to INDICES); `key`
-    keeps the widgets separate when the section appears on more than one tab.
+    keeps the widgets separate when the section appears on more than one page.
+    `chooser`, if given, draws a picker under the heading and returns the names to show.
     """
     symbols = symbols if symbols is not None else INDICES
     st.subheader("Historical Performance")
+    if chooser is not None:
+        selected = chooser()
+        if not selected:
+            st.info("Select at least one holding above to see its history.")
+            return
     full = fetch_history_full(tuple(symbols.items()))
     if full.empty:
         st.warning("Historical data is unavailable right now.")
@@ -568,7 +576,51 @@ def watchlist_page(ma_windows: list):
     holdings = {label_of(item): item["symbol"] for item in visible_holdings()}
     if holdings:
         st.divider()
-        history_section(list(holdings), ma_windows, symbols=holdings, key="watch")
+        history_section(
+            list(holdings), ma_windows, symbols=holdings, key="watch", chooser=history_chooser
+        )
+
+
+# ---------- Watchlist history picker ----------
+def _remember_history_choice():
+    chosen = set(st.session_state.get("hist_sel") or [])
+    st.session_state["hist_hidden"] = {
+        i["symbol"] for i in visible_holdings() if label_of(i) not in chosen
+    }
+
+
+def _history_show_all(show: bool):
+    st.session_state["hist_hidden"] = (
+        set() if show else {i["symbol"] for i in visible_holdings()}
+    )
+
+
+def history_chooser() -> list:
+    """Click holdings on/off to compare just a few in the history charts."""
+    items = visible_holdings()
+    labels = [label_of(i) for i in items]
+    hidden = st.session_state.get("hist_hidden", set())
+    # New holdings start switched on; ones you switched off stay off
+    wanted = [label_of(i) for i in items if i["symbol"] not in hidden]
+    if st.session_state.get("hist_sel") != wanted:
+        st.session_state["hist_sel"] = wanted
+
+    c1, c2, c3 = st.columns([8, 1, 1], vertical_alignment="center")
+    with c1:
+        if hasattr(st, "pills"):  # Streamlit 1.40+
+            st.pills(
+                "Show in charts", labels, selection_mode="multi", key="hist_sel",
+                on_change=_remember_history_choice, label_visibility="collapsed",
+            )
+        else:
+            st.multiselect(
+                "Show in charts", labels, key="hist_sel",
+                on_change=_remember_history_choice, label_visibility="collapsed",
+            )
+    c2.button("All", on_click=_history_show_all, args=(True,), use_container_width=True)
+    c3.button("None", on_click=_history_show_all, args=(False,), use_container_width=True)
+    chosen = set(st.session_state.get("hist_sel") or [])
+    return [label for label in labels if label in chosen]
 
 
 # ---------- Sidebar pickers ----------
