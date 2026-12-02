@@ -355,6 +355,24 @@ def search_symbols(query: str, asset_type: str) -> list:
     return [q["symbol"] for q in quotes if q.get("symbol") and q.get("quoteType") in wanted]
 
 
+def flash(message: str):
+    """Show a success message after a rerun (used when the watchlist changes)."""
+    st.session_state["flash"] = message
+    st.rerun()
+
+
+def show_flash():
+    message = st.session_state.pop("flash", None)
+    if message:
+        st.success(message)
+
+
+def visible_holdings() -> list:
+    """Watchlist entries ticked in the sidebar."""
+    hidden = st.session_state.get("watch_hidden", set())
+    return [i for i in st.session_state.watchlist if i["symbol"] not in hidden]
+
+
 def label_of(item: dict) -> str:
     """What the user typed (e.g. TDB902); falls back to the Yahoo symbol."""
     return item.get("label") or item["symbol"]
@@ -394,7 +412,7 @@ def add_to_watchlist(raw_symbol: str, asset_type: str, display: str = ""):
                 old = label_of(item)
                 item["label"] = shown
                 save_watchlist(st.session_state.watchlist)
-                st.success(f"{old} is now shown as {shown}.")
+                flash(f"{old} is now shown as {shown}.")
             else:
                 st.info(f"{code} is already in your watchlist.")
             return
@@ -426,7 +444,7 @@ def add_to_watchlist(raw_symbol: str, asset_type: str, display: str = ""):
 
     st.session_state.watchlist.append({"symbol": symbol, "label": shown, "type": asset_type})
     save_watchlist(st.session_state.watchlist)
-    st.success(f"Added {shown}." + (f" (Yahoo symbol: {symbol})" if symbol != shown else ""))
+    flash(f"Added {shown}." + (f" (Yahoo symbol: {symbol})" if symbol != shown else ""))
 
 
 def watchlist_controls():
@@ -478,14 +496,17 @@ def edit_display_names():
         if item["symbol"] == symbol:
             item["label"] = new_label
     save_watchlist(items)
-    st.success(f"{symbol} is now shown as {new_label}.")
+    flash(f"{symbol} is now shown as {new_label}.")
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def watchlist_cards():
-    items = st.session_state.watchlist
-    if not items:
+    if not st.session_state.watchlist:
         st.info("Your watchlist is empty. Add a stock or mutual fund above.")
+        return
+    items = visible_holdings()
+    if not items:
+        st.info("Select at least one holding in the sidebar.")
         return
 
     for start in range(0, len(items), 4):
@@ -501,7 +522,7 @@ def watchlist_cards():
                 shown = label_of(item)
                 # Yahoo symbol first, then the user's code (e.g. "0P000071W8.TO · TDB902").
                 # With no separate code, show Yahoo's name instead, unless it just repeats the ID.
-                if shown.upper() != symbol.upper():
+                if shown.upper() not in (symbol.upper(), symbol.upper().split(".")[0]):
                     label = f"{symbol} · {shown}"
                 elif name.upper() != symbol.upper():
                     label = f"{symbol} · {name}"
@@ -540,47 +561,91 @@ def watchlist_page(ma_windows: list):
     st.caption(
         "Stocks are compared with the previous close; mutual funds with the previous day's NAV."
     )
+    show_flash()
     watchlist_controls()
     watchlist_cards()
 
-    holdings = {label_of(item): item["symbol"] for item in st.session_state.watchlist}
+    holdings = {label_of(item): item["symbol"] for item in visible_holdings()}
     if holdings:
         st.divider()
         history_section(list(holdings), ma_windows, symbols=holdings, key="watch")
 
 
+# ---------- Sidebar pickers ----------
+def _remember_indices():
+    st.session_state["_indices_keep"] = st.session_state["indices_sel"]
+
+
+def indices_picker() -> list:
+    # Streamlit forgets a widget's value while its page is hidden, so restore it
+    if "indices_sel" not in st.session_state:
+        st.session_state["indices_sel"] = st.session_state.get("_indices_keep", DEFAULT_SELECTION)
+    return st.multiselect(
+        "Indices", list(INDICES), key="indices_sel", on_change=_remember_indices
+    )
+
+
+def _remember_watch_selection():
+    chosen = set(st.session_state["watch_sel"])
+    st.session_state["watch_hidden"] = {
+        i["symbol"] for i in st.session_state.watchlist if label_of(i) not in chosen
+    }
+
+
+def watchlist_picker():
+    items = st.session_state.watchlist
+    if not items:
+        st.caption("Your watchlist is empty. Add holdings on this page.")
+        return
+    labels = [label_of(i) for i in items]
+    # Everything not deliberately unticked is shown, so new holdings appear ticked
+    wanted = [label_of(i) for i in visible_holdings()]
+    if st.session_state.get("watch_sel") != wanted:
+        st.session_state["watch_sel"] = wanted
+    st.multiselect(
+        "My watchlist", labels, key="watch_sel", on_change=_remember_watch_selection
+    )
+
+
 # ---------- Layout ----------
-# Theme is remembered in the page URL (?theme=dark / ?theme=light), so a refresh keeps it.
+PAGES = ["Market Indices", "My Watchlist"]
+
+# Theme and page are remembered in the page URL (?theme=dark&page=watchlist), so a refresh keeps them.
 if "theme_mode" not in st.session_state:
     url_theme = str(st.query_params.get("theme", "dark")).lower()
     st.session_state["theme_mode"] = "Light" if url_theme == "light" else "Dark"
+if "page" not in st.session_state:
+    url_page = str(st.query_params.get("page", "")).lower()
+    st.session_state["page"] = "My Watchlist" if url_page == "watchlist" else "Market Indices"
+if "watchlist" not in st.session_state:
+    st.session_state.watchlist = load_watchlist()
+
+st.title("📈 Major Market Indices")
+page = st.radio("Page", PAGES, horizontal=True, key="page", label_visibility="collapsed")
+st.query_params["page"] = "watchlist" if page == "My Watchlist" else "indices"
 
 with st.sidebar:
     st.header("Settings")
     st.radio("Theme", ["Light", "Dark"], horizontal=True, key="theme_mode")
     st.query_params["theme"] = st.session_state["theme_mode"].lower()
-    selected = st.multiselect(
-        "Indices", list(INDICES), default=DEFAULT_SELECTION
-    )
+    if page == "Market Indices":
+        selected = indices_picker()
+    else:
+        watchlist_picker()
     ma_windows = st.multiselect(
         "Moving averages (days)", [20, 50, 100, 200], default=[50, 200]
     )
 
-if "watchlist" not in st.session_state:
-    st.session_state.watchlist = load_watchlist()
-
 apply_theme()
-selected = [n for n in INDICES if n in selected]  # keep the fixed order above
-st.title("📈 Major Market Indices")
-tab_indices, tab_watchlist = st.tabs(["Market Indices", "My Watchlist"])
+st.divider()
 
-with tab_indices:
+if page == "Market Indices":
+    selected = [n for n in INDICES if n in selected]  # keep the fixed order above
     if not selected:
         st.info("Select at least one index in the sidebar.")
     else:
         live_dashboard(tuple(selected))
         st.divider()
         history_section(selected, sorted(ma_windows))
-
-with tab_watchlist:
+else:
     watchlist_page(sorted(ma_windows))
