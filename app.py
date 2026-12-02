@@ -322,11 +322,38 @@ def fetch_name(symbol: str) -> str:
         return symbol
 
 
+SEARCH_TYPES = {"Mutual fund": {"MUTUALFUND"}, "Stock": {"EQUITY", "ETF"}}
+
+
+@st.cache_data(ttl=24 * 60 * 60)
+def search_symbols(query: str, asset_type: str) -> list:
+    """Yahoo Finance search, used when a code isn't a Yahoo symbol itself.
+
+    Canadian mutual funds are a common case: Yahoo lists them under its own
+    IDs (e.g. 0P0000XXXX.TO) rather than FundSERV codes such as TDB902.
+    """
+    try:
+        quotes = yf.Search(query, max_results=10).quotes
+    except Exception:
+        return []
+    wanted = SEARCH_TYPES.get(asset_type, set())
+    return [q["symbol"] for q in quotes if q.get("symbol") and q.get("quoteType") in wanted]
+
+
+def label_of(item: dict) -> str:
+    """What the user typed (e.g. TDB902); falls back to the Yahoo symbol."""
+    return item.get("label") or item["symbol"]
+
+
 def load_watchlist() -> list:
     try:
         data = json.loads(WATCHLIST_FILE.read_text())
         return [
-            {"symbol": str(d["symbol"]).upper(), "type": d.get("type", "Stock")}
+            {
+                "symbol": str(d["symbol"]).upper(),
+                "label": str(d.get("label") or d["symbol"]).upper(),
+                "type": d.get("type", "Stock"),
+            }
             for d in data
             if d.get("symbol")
         ]
@@ -339,41 +366,57 @@ def save_watchlist(items: list):
 
 
 def add_to_watchlist(raw_symbol: str, asset_type: str):
-    symbol = raw_symbol.strip().upper()
-    if not symbol:
-        st.warning("Enter a ticker symbol.")
+    code = raw_symbol.strip().upper()
+    if not code:
+        st.warning("Enter a ticker symbol or fund code.")
         return
-    if any(item["symbol"] == symbol for item in st.session_state.watchlist):
-        st.info(f"{symbol} is already in your watchlist.")
+    if any(code in (item["symbol"], label_of(item)) for item in st.session_state.watchlist):
+        st.info(f"{code} is already in your watchlist.")
         return
-    if fetch_holding(symbol, asset_type) is None:
+
+    # Try the code as a Yahoo symbol first, then fall back to Yahoo's search.
+    symbol = code if fetch_holding(code, asset_type) is not None else None
+    if symbol is None:
+        for candidate in search_symbols(code, asset_type)[:5]:
+            if fetch_holding(candidate, asset_type) is not None:
+                symbol = candidate
+                break
+    if symbol is None:
         st.error(
-            f"Couldn't find price data for **{symbol}**. Check the symbol "
-            "(use `.TO` for TSX listings, e.g. `SHOP.TO`) and the type."
+            f"Couldn't find price data for **{code}**. Check the symbol and the type "
+            "(use `.TO` for TSX listings, e.g. `SHOP.TO`). For a Canadian mutual "
+            "fund, search the fund name on finance.yahoo.com and enter the symbol "
+            "it shows (it looks like `0P0000XXXX.TO`)."
         )
         return
-    st.session_state.watchlist.append({"symbol": symbol, "type": asset_type})
+    if any(item["symbol"] == symbol for item in st.session_state.watchlist):
+        st.info(f"{code} is already in your watchlist (as {symbol}).")
+        return
+
+    st.session_state.watchlist.append({"symbol": symbol, "label": code, "type": asset_type})
     save_watchlist(st.session_state.watchlist)
-    st.success(f"Added {symbol}.")
+    st.success(f"Added {code}." + (f" (Yahoo symbol: {symbol})" if symbol != code else ""))
 
 
 def watchlist_controls():
     with st.form("add_holding", clear_on_submit=True):
         c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
-        symbol = c1.text_input("Ticker symbol", placeholder="e.g. AAPL, SHOP.TO, VFIAX")
+        symbol = c1.text_input(
+            "Ticker symbol or fund code", placeholder="e.g. AAPL, SHOP.TO, VFIAX, TDB902"
+        )
         asset_type = c2.selectbox("Type", ASSET_TYPES)
         submitted = c3.form_submit_button("Add", use_container_width=True)
     if submitted:
         add_to_watchlist(symbol, asset_type)
 
-    symbols = [item["symbol"] for item in st.session_state.watchlist]
-    if symbols:
+    labels = [label_of(item) for item in st.session_state.watchlist]
+    if labels:
         c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
-        to_remove = c1.multiselect("Remove from watchlist", options=symbols)
+        to_remove = c1.multiselect("Remove from watchlist", options=labels)
         if c2.button("Remove", disabled=not to_remove, use_container_width=True):
             st.session_state.watchlist = [
                 item for item in st.session_state.watchlist
-                if item["symbol"] not in to_remove
+                if label_of(item) not in to_remove
             ]
             save_watchlist(st.session_state.watchlist)
             st.rerun()
@@ -392,7 +435,7 @@ def watchlist_cards():
             symbol, kind = item["symbol"], item["type"]
             q = fetch_holding(symbol, kind)
             with col:
-                label = f"{symbol} · {fetch_name(symbol)}"
+                label = f"{label_of(item)} · {fetch_name(symbol)}"
                 if q is None:
                     st.metric(label, "N/A")
                     st.caption(f"{kind} · data unavailable")
@@ -427,7 +470,7 @@ def watchlist_page(ma_windows: list):
     watchlist_controls()
     watchlist_cards()
 
-    holdings = {item["symbol"]: item["symbol"] for item in st.session_state.watchlist}
+    holdings = {label_of(item): item["symbol"] for item in st.session_state.watchlist}
     if holdings:
         st.divider()
         history_section(list(holdings), ma_windows, symbols=holdings, key="watch")
