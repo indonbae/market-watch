@@ -456,6 +456,41 @@ def watchlist_controls():
             save_watchlist(st.session_state.watchlist)
             st.rerun()
 
+        edit_display_names()
+
+
+def edit_display_names():
+    """Table for setting the code shown on each card (e.g. TDB902 for 0P000071W8.TO)."""
+    items = st.session_state.watchlist
+    with st.expander("Edit display names"):
+        st.caption(
+            "Type the code you want on each card, e.g. TDB902. "
+            "Cards show as “Yahoo symbol · display name”."
+        )
+        table = pd.DataFrame(
+            [{"Yahoo symbol": i["symbol"], "Display name": label_of(i)} for i in items]
+        )
+        edited = st.data_editor(
+            table,
+            disabled=["Yahoo symbol"],
+            hide_index=True,
+            use_container_width=True,
+            # New key whenever the list changes, so the editor never shows stale rows
+            key="names_" + "|".join(i["symbol"] for i in items),
+        )
+        if st.button("Save names"):
+            new_labels = [
+                str(v).strip().upper() if pd.notna(v) and str(v).strip() else item["symbol"]
+                for item, v in zip(items, edited["Display name"])
+            ]
+            if len(set(new_labels)) != len(new_labels):
+                st.error("Two holdings have the same display name. Make each one different.")
+                return
+            for item, new in zip(items, new_labels):
+                item["label"] = new
+            save_watchlist(items)
+            st.rerun()
+
 
 @st.fragment(run_every=REFRESH_SECONDS)
 def watchlist_cards():
@@ -471,6 +506,9 @@ def watchlist_cards():
             q = fetch_holding(symbol, kind)
             with col:
                 name = fetch_name(symbol)
+                # Yahoo sometimes "names" Canadian funds as "(0P000071W8.TO)"; treat that as no name
+                if name.strip("()[] ").upper() == symbol.upper():
+                    name = symbol
                 shown = label_of(item)
                 # Yahoo symbol first, then the user's code (e.g. "0P000071W8.TO · TDB902").
                 # With no separate code, show Yahoo's name instead, unless it just repeats the ID.
