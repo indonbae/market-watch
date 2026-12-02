@@ -2,85 +2,311 @@ import datetime as dt
 import json
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
 INDICES = {
-    "S&P 500": "^GSPC",
     "Dow Jones": "^DJI",
     "NASDAQ Composite": "^IXIC",
+    "NASDAQ 100": "^NDX",
+    "S&P 500": "^GSPC",
     "S&P/TSX Composite": "^GSPTSE",
+    "S&P/TSX Venture": "^SPCDNX",
+    "Russell 2000": "^RUT",
+    "VIX (Volatility)": "^VIX",
 }
+DEFAULT_SELECTION = [
+    "Dow Jones", "NASDAQ Composite", "NASDAQ 100", "S&P 500", "S&P/TSX Composite"
+]
 REFRESH_SECONDS = 60
+
+PALETTES = {
+    "Light": {
+        "bg": "#ffffff", "sidebar": "#f0f2f6", "text": "#262730", "muted": "#6b7280",
+        "grid": "#e3e6ec", "border": "#cfd3db", "input": "#ffffff", "scheme": "light",
+    },
+    "Dark": {
+        "bg": "#0e1117", "sidebar": "#1a1d26", "text": "#fafafa", "muted": "#a3a8b8",
+        "grid": "#2c303c", "border": "#3a3f4e", "input": "#262a36", "scheme": "dark",
+    },
+}
+SERIES_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#e74c3c", "#9b59b6", "#1abc9c", "#e67e22", "#f06292"]
+
+PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
+PERIOD_OPTIONS = ["1M", "3M", "6M", "YTD", "TTM (1Y)", "3Y", "5Y", "Custom"]
+
 WATCHLIST_FILE = Path(__file__).with_name("watchlist.json")
 ASSET_TYPES = ["Stock", "Mutual fund"]
 
 st.set_page_config(page_title="Market Indices", page_icon="📈", layout="wide")
 
 
-# ---------------------------------------------------------------------------
-# Data fetching
-# ---------------------------------------------------------------------------
-def _intraday_quote(symbol):
-    """Live price vs. previous close, plus a 5-minute intraday series."""
+def current_palette() -> dict:
+    return PALETTES[st.session_state.get("theme_mode", "Dark")]
+
+
+def apply_theme():
+    """Restyle the page for the chosen Light/Dark mode."""
+    p = current_palette()
+    st.markdown(
+        f"""
+<style>
+:root, .stApp {{ color-scheme: {p['scheme']}; }}
+.stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {{
+    background-color: {p['bg']}; color: {p['text']};
+}}
+[data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child {{
+    background-color: {p['sidebar']};
+}}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp p, .stApp label, .stApp li,
+[data-testid="stMetricLabel"], [data-testid="stMetricValue"] {{
+    color: {p['text']};
+}}
+.stApp [data-testid="stCaptionContainer"] p {{ color: {p['muted']}; }}
+.stApp hr {{ border-color: {p['border']}; }}
+div[data-baseweb="select"] > div, div[data-baseweb="input"] > div,
+div[data-baseweb="base-input"] {{
+    background-color: {p['input']}; border-color: {p['border']}; color: {p['text']};
+}}
+.stApp input {{ color: {p['text']} !important; -webkit-text-fill-color: {p['text']}; }}
+div[data-baseweb="popover"] ul, div[data-baseweb="popover"] li,
+div[data-baseweb="menu"], div[data-baseweb="calendar"] {{
+    background-color: {p['input']}; color: {p['text']};
+}}
+div[data-baseweb="calendar"] * {{ color: {p['text']}; }}
+</style>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def line_zoom(df: pd.DataFrame, height: int):
+    """Line chart whose y-axis fits the data instead of starting at zero."""
+    p = current_palette()
+    data = df.copy()
+    data.index.name = "Date"
+    data = (
+        data.reset_index()
+        .melt("Date", var_name="Series", value_name="Value")
+        .dropna()
+    )
+    multi = data["Series"].nunique() > 1
+    chart = (
+        alt.Chart(data)
+        .mark_line()
+        .encode(
+            x=alt.X("Date:T", title=None),
+            y=alt.Y("Value:Q", title=None, scale=alt.Scale(zero=False)),
+            color=alt.Color(
+                "Series:N",
+                title=None,
+                scale=alt.Scale(range=SERIES_COLORS),
+                legend=alt.Legend(orient="bottom") if multi else None,
+            ),
+            tooltip=["Date:T", "Series:N", alt.Tooltip("Value:Q", format=",.2f")],
+        )
+        .properties(height=height)
+        .configure(background=p["bg"])
+        .configure_axis(
+            labelColor=p["muted"], gridColor=p["grid"],
+            domainColor=p["grid"], tickColor=p["grid"],
+        )
+        .configure_legend(labelColor=p["text"])
+        .configure_view(strokeWidth=0)
+    )
+    st.altair_chart(chart, use_container_width=True, theme=None)
+
+
+# ---------- Live quotes ----------
+@st.cache_data(ttl=REFRESH_SECONDS)
+def fetch_quotes(names: tuple):
+    results = {}
+    for name in names:
+        try:
+            ticker = yf.Ticker(INDICES[name])
+            info = ticker.fast_info
+            price = float(info["last_price"])
+            prev = float(info["previous_close"])
+            intraday = ticker.history(period="1d", interval="5m")["Close"]
+            results[name] = {
+                "price": price,
+                "change": price - prev,
+                "pct": (price - prev) / prev * 100,
+                "series": intraday,
+            }
+        except Exception:
+            results[name] = None
+    return results, dt.datetime.now()
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def live_dashboard(names: tuple):
+    quotes, fetched_at = fetch_quotes(names)
+
+    # Show the trading day the quotes belong to (the last session if the market is closed)
+    dates = [
+        q["series"].index.max().date()
+        for q in quotes.values()
+        if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty
+    ]
+    trade_date = max(dates) if dates else dt.date.today()
+    st.subheader(f"{trade_date:%A}, {trade_date:%B} {trade_date.day}, {trade_date.year}")
+    st.caption("Daily change is measured against the previous close.")
+
+    items = list(quotes.items())
+    for start in range(0, len(items), 4):
+        cols = st.columns(4)
+        for col, (name, q) in zip(cols, items[start:start + 4]):
+            with col:
+                if q is None:
+                    st.metric(name, "N/A")
+                    st.caption("Data unavailable")
+                    continue
+                st.metric(
+                    name,
+                    f"{q['price']:,.2f}",
+                    f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
+                    # A rising VIX means rising fear, so flip the colours
+                    delta_color="inverse" if "VIX" in name else "normal",
+                )
+                if isinstance(q["series"], pd.Series) and not q["series"].empty:
+                    line_zoom(q["series"].to_frame("Price"), 100)
+    st.caption(
+        f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
+        f"{REFRESH_SECONDS}s · data via Yahoo Finance, may be delayed ~15 min"
+    )
+
+
+# ---------- Historical data ----------
+@st.cache_data(ttl=3600)
+def fetch_history_full(indices: tuple) -> pd.DataFrame:
+    """Full daily close history for every index (sliced later by the UI).
+
+    The index list is passed in so the cache refreshes whenever INDICES changes.
+    """
+    frames = {}
+    for name, symbol in indices:
+        try:
+            s = yf.Ticker(symbol).history(period="max", interval="1d")["Close"]
+            s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
+            frames[name] = s[~s.index.duplicated(keep="last")]
+        except Exception:
+            continue
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, axis=1).sort_index()
+
+
+def period_start(label: str, end: pd.Timestamp) -> pd.Timestamp:
+    if label == "YTD":
+        return pd.Timestamp(end.year, 1, 1)
+    return end - pd.DateOffset(months=PERIOD_MONTHS[label])
+
+
+def history_section(selected: list, ma_windows: list):
+    st.subheader("Historical Performance")
+    full = fetch_history_full(tuple(INDICES.items()))
+    if full.empty:
+        st.warning("Historical data is unavailable right now.")
+        return
+
+    last_date = full.index.max()
+    label = st.radio(
+        "Period", PERIOD_OPTIONS, horizontal=True, index=4, label_visibility="collapsed"
+    )
+
+    if label == "Custom":
+        picked = st.date_input(
+            "Date range",
+            value=((last_date - pd.DateOffset(months=6)).date(), last_date.date()),
+            min_value=full.index.min().date(),
+            max_value=last_date.date(),
+        )
+        if not isinstance(picked, (list, tuple)) or len(picked) != 2:
+            st.info("Pick both a start and an end date.")
+            return
+        start, end = pd.Timestamp(picked[0]), pd.Timestamp(picked[1])
+    else:
+        start, end = period_start(label, last_date), last_date
+
+    cols_available = [n for n in selected if n in full.columns]
+    view = full.loc[start:end, cols_available].dropna(axis=1, how="all")
+    if view.empty:
+        st.warning("No data for the selected indices in this date range.")
+        return
+    view = view.ffill()  # US and Canadian holidays differ; carry the last close
+
+    # Period returns
+    cols = st.columns(min(len(view.columns), 4))
+    for i, name in enumerate(view.columns):
+        s = view[name].dropna()
+        ret = (s.iloc[-1] / s.iloc[0] - 1) * 100
+        with cols[i % len(cols)]:
+            st.metric(f"{name} · {label}", f"{ret:+.2f}%")
+
+    # Comparison chart, rebased to 0% at the start
+    st.markdown("**Comparison (% change since start of period)**")
+    rebased = (view / view.bfill().iloc[0] - 1) * 100
+    line_zoom(rebased, 350)
+
+    # Individual charts with optional moving averages
+    st.markdown("**Index levels**" + (" with moving averages" if ma_windows else ""))
+    left, right = st.columns(2)
+    for i, name in enumerate(view.columns):
+        full_series = full[name].dropna()
+        chart = pd.DataFrame({"Price": full_series})
+        for w in ma_windows:
+            # Computed on the full history so the line is valid from day one
+            chart[f"{w}-day MA"] = full_series.rolling(w).mean()
+        chart = chart.loc[start:end]
+        with (left if i % 2 == 0 else right):
+            st.caption(name)
+            line_zoom(chart, 240)
+
+
+# ---------- Watchlist (user-added stocks and mutual funds) ----------
+def _stock_quote(symbol: str) -> dict:
+    """Live price vs. previous close, plus today's 5-minute series."""
     ticker = yf.Ticker(symbol)
     info = ticker.fast_info
     price = float(info["last_price"])
     prev = float(info["previous_close"])
     series = ticker.history(period="1d", interval="5m")["Close"]
     return {
-        "price": price,
-        "change": price - prev,
-        "pct": (price - prev) / prev * 100,
-        "series": series,
+        "price": price, "change": price - prev,
+        "pct": (price - prev) / prev * 100, "series": series,
     }
 
 
-def _daily_quote(symbol):
+def _fund_quote(symbol: str) -> dict:
     """Latest NAV vs. prior NAV, plus a 1-month daily series.
 
-    Mutual funds price once a day after the close and have no intraday
-    data, so they are quoted from daily closes instead.
+    Mutual funds price once a day after the close and have no intraday data.
     """
     closes = yf.Ticker(symbol).history(period="1mo", interval="1d")["Close"].dropna()
     if len(closes) < 2:
         raise ValueError(f"Not enough price history for {symbol}")
     price, prev = float(closes.iloc[-1]), float(closes.iloc[-2])
     return {
-        "price": price,
-        "change": price - prev,
-        "pct": (price - prev) / prev * 100,
-        "series": closes,
+        "price": price, "change": price - prev,
+        "pct": (price - prev) / prev * 100, "series": closes,
     }
 
 
 @st.cache_data(ttl=REFRESH_SECONDS)
-def fetch_quotes():
-    """Fetch latest price, previous close and an intraday series per index."""
-    results = {}
-    for name, symbol in INDICES.items():
-        try:
-            results[name] = _intraday_quote(symbol)
-        except Exception:
-            results[name] = None
-    return results, dt.datetime.now()
-
-
-@st.cache_data(ttl=REFRESH_SECONDS)
-def fetch_holding(symbol, asset_type):
-    """Quote one watchlist entry; returns None if the symbol can't be priced."""
+def fetch_holding(symbol: str, asset_type: str):
+    """Quote one watchlist entry; None if the symbol can't be priced."""
     try:
-        if asset_type == "Mutual fund":
-            return _daily_quote(symbol)
-        return _intraday_quote(symbol)
+        return _fund_quote(symbol) if asset_type == "Mutual fund" else _stock_quote(symbol)
     except Exception:
         return None
 
 
 @st.cache_data(ttl=24 * 60 * 60)
-def fetch_name(symbol):
-    """Look up a display name (slow call, so cached for a day)."""
+def fetch_name(symbol: str) -> str:
+    """Display name for a symbol (slow lookup, cached for a day)."""
     try:
         info = yf.Ticker(symbol).info
         return info.get("shortName") or info.get("longName") or symbol
@@ -88,10 +314,7 @@ def fetch_name(symbol):
         return symbol
 
 
-# ---------------------------------------------------------------------------
-# Watchlist persistence
-# ---------------------------------------------------------------------------
-def load_watchlist():
+def load_watchlist() -> list:
     try:
         data = json.loads(WATCHLIST_FILE.read_text())
         return [
@@ -99,50 +322,15 @@ def load_watchlist():
             for d in data
             if d.get("symbol")
         ]
-    except (FileNotFoundError, json.JSONDecodeError, TypeError, KeyError):
+    except (FileNotFoundError, json.JSONDecodeError, TypeError, KeyError, AttributeError):
         return []
 
 
-def save_watchlist(items):
+def save_watchlist(items: list):
     WATCHLIST_FILE.write_text(json.dumps(items, indent=2))
 
 
-if "watchlist" not in st.session_state:
-    st.session_state.watchlist = load_watchlist()
-
-
-# ---------------------------------------------------------------------------
-# Tab 1: market indices
-# ---------------------------------------------------------------------------
-@st.fragment(run_every=REFRESH_SECONDS)
-def dashboard():
-    quotes, fetched_at = fetch_quotes()
-    cols = st.columns(len(INDICES))
-
-    for col, (name, q) in zip(cols, quotes.items()):
-        with col:
-            if q is None:
-                st.metric(name, "N/A")
-                st.caption("Data unavailable")
-                continue
-            st.metric(
-                name,
-                f"{q['price']:,.2f}",
-                f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
-            )
-            if isinstance(q["series"], pd.Series) and not q["series"].empty:
-                st.line_chart(q["series"], height=100)
-
-    st.caption(
-        f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
-        f"{REFRESH_SECONDS}s · data via Yahoo Finance, may be delayed ~15 min"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Tab 2: user watchlist
-# ---------------------------------------------------------------------------
-def add_to_watchlist(raw_symbol, asset_type):
+def add_to_watchlist(raw_symbol: str, asset_type: str):
     symbol = raw_symbol.strip().upper()
     if not symbol:
         st.warning("Enter a ticker symbol.")
@@ -153,7 +341,7 @@ def add_to_watchlist(raw_symbol, asset_type):
     if fetch_holding(symbol, asset_type) is None:
         st.error(
             f"Couldn't find price data for **{symbol}**. Check the symbol "
-            "(e.g. use `.TO` for TSX listings like `SHOP.TO`) and the type."
+            "(use `.TO` for TSX listings, e.g. `SHOP.TO`) and the type."
         )
         return
     st.session_state.watchlist.append({"symbol": symbol, "type": asset_type})
@@ -164,9 +352,7 @@ def add_to_watchlist(raw_symbol, asset_type):
 def watchlist_controls():
     with st.form("add_holding", clear_on_submit=True):
         c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
-        symbol = c1.text_input(
-            "Ticker symbol", placeholder="e.g. AAPL, SHOP.TO, VFIAX"
-        )
+        symbol = c1.text_input("Ticker symbol", placeholder="e.g. AAPL, SHOP.TO, VFIAX")
         asset_type = c2.selectbox("Type", ASSET_TYPES)
         submitted = c3.form_submit_button("Add", use_container_width=True)
     if submitted:
@@ -178,8 +364,7 @@ def watchlist_controls():
         to_remove = c1.multiselect("Remove from watchlist", options=symbols)
         if c2.button("Remove", disabled=not to_remove, use_container_width=True):
             st.session_state.watchlist = [
-                item
-                for item in st.session_state.watchlist
+                item for item in st.session_state.watchlist
                 if item["symbol"] not in to_remove
             ]
             save_watchlist(st.session_state.watchlist)
@@ -187,39 +372,31 @@ def watchlist_controls():
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
-def watchlist_table():
+def watchlist_cards():
     items = st.session_state.watchlist
     if not items:
         st.info("Your watchlist is empty. Add a stock or mutual fund above.")
         return
 
-    rows = []
-    for item in items:
-        q = fetch_holding(item["symbol"], item["type"])
-        rows.append(
-            {
-                "Symbol": item["symbol"],
-                "Name": fetch_name(item["symbol"]),
-                "Type": item["type"],
-                "Price": q["price"] if q else None,
-                "Change": q["change"] if q else None,
-                "% Change": q["pct"] if q else None,
-                "Trend": q["series"].tolist() if q else [],
-            }
-        )
-
-    st.dataframe(
-        pd.DataFrame(rows),
-        hide_index=True,
-        column_config={
-            "Price": st.column_config.NumberColumn(format="%.2f"),
-            "Change": st.column_config.NumberColumn(format="%+.2f"),
-            "% Change": st.column_config.NumberColumn(format="%+.2f%%"),
-            "Trend": st.column_config.LineChartColumn(
-                "Trend", help="Stocks: today (5-min). Mutual funds: last month."
-            ),
-        },
-    )
+    for start in range(0, len(items), 4):
+        cols = st.columns(4)
+        for col, item in zip(cols, items[start:start + 4]):
+            symbol, kind = item["symbol"], item["type"]
+            q = fetch_holding(symbol, kind)
+            with col:
+                label = f"{symbol} · {fetch_name(symbol)}"
+                if q is None:
+                    st.metric(label, "N/A")
+                    st.caption(f"{kind} · data unavailable")
+                    continue
+                st.metric(
+                    label,
+                    f"{q['price']:,.2f}",
+                    f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
+                )
+                st.caption(kind + (" · last month" if kind == "Mutual fund" else " · today"))
+                if isinstance(q["series"], pd.Series) and not q["series"].empty:
+                    line_zoom(q["series"].to_frame("Price"), 100)
     st.caption(
         f"Last updated {dt.datetime.now():%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{REFRESH_SECONDS}s · mutual fund NAVs update once a day after the close"
@@ -227,18 +404,45 @@ def watchlist_table():
 
 
 def watchlist_page():
+    st.caption(
+        "Stocks are compared with the previous close; mutual funds with the previous day's NAV."
+    )
     watchlist_controls()
-    watchlist_table()
+    watchlist_cards()
 
 
-# ---------------------------------------------------------------------------
-# Layout
-# ---------------------------------------------------------------------------
-st.title("📈 Markets")
-tab_indices, tab_watchlist = st.tabs(["Major Indices", "My Watchlist"])
+# ---------- Layout ----------
+# Theme is remembered in the page URL (?theme=dark / ?theme=light), so a refresh keeps it.
+if "theme_mode" not in st.session_state:
+    url_theme = str(st.query_params.get("theme", "dark")).lower()
+    st.session_state["theme_mode"] = "Light" if url_theme == "light" else "Dark"
+
+with st.sidebar:
+    st.header("Settings")
+    st.radio("Theme", ["Light", "Dark"], horizontal=True, key="theme_mode")
+    st.query_params["theme"] = st.session_state["theme_mode"].lower()
+    selected = st.multiselect(
+        "Indices", list(INDICES), default=DEFAULT_SELECTION
+    )
+    ma_windows = st.multiselect(
+        "Moving averages (days)", [20, 50, 100, 200], default=[50, 200]
+    )
+
+if "watchlist" not in st.session_state:
+    st.session_state.watchlist = load_watchlist()
+
+apply_theme()
+selected = [n for n in INDICES if n in selected]  # keep the fixed order above
+st.title("📈 Major Market Indices")
+tab_indices, tab_watchlist = st.tabs(["Market Indices", "My Watchlist"])
 
 with tab_indices:
-    dashboard()
+    if not selected:
+        st.info("Select at least one index in the sidebar.")
+    else:
+        live_dashboard(tuple(selected))
+        st.divider()
+        history_section(selected, sorted(ma_windows))
 
 with tab_watchlist:
     watchlist_page()
