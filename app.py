@@ -460,36 +460,25 @@ def watchlist_controls():
 
 
 def edit_display_names():
-    """Table for setting the code shown on each card (e.g. TDB902 for 0P000071W8.TO)."""
+    """Set the code shown on a card, e.g. TDB902 for 0P000071W8.TO."""
     items = st.session_state.watchlist
-    with st.expander("Edit display names"):
-        st.caption(
-            "Type the code you want on each card, e.g. TDB902. "
-            "Cards show as “Yahoo symbol · display name”."
-        )
-        table = pd.DataFrame(
-            [{"Yahoo symbol": i["symbol"], "Display name": label_of(i)} for i in items]
-        )
-        edited = st.data_editor(
-            table,
-            disabled=["Yahoo symbol"],
-            hide_index=True,
-            use_container_width=True,
-            # New key whenever the list changes, so the editor never shows stale rows
-            key="names_" + "|".join(i["symbol"] for i in items),
-        )
-        if st.button("Save names"):
-            new_labels = [
-                str(v).strip().upper() if pd.notna(v) and str(v).strip() else item["symbol"]
-                for item, v in zip(items, edited["Display name"])
-            ]
-            if len(set(new_labels)) != len(new_labels):
-                st.error("Two holdings have the same display name. Make each one different.")
-                return
-            for item, new in zip(items, new_labels):
-                item["label"] = new
-            save_watchlist(items)
-            st.rerun()
+    with st.form("rename_holding", clear_on_submit=True):
+        st.markdown("**Display name** · cards show as “Yahoo symbol · display name”")
+        c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
+        symbol = c1.selectbox("Holding (Yahoo symbol)", [i["symbol"] for i in items])
+        new_name = c2.text_input("Display name", placeholder="e.g. TDB902")
+        saved = c3.form_submit_button("Save", use_container_width=True)
+    if not saved:
+        return
+    new_label = new_name.strip().upper() or symbol  # blank resets to the Yahoo symbol
+    if any(label_of(i) == new_label and i["symbol"] != symbol for i in items):
+        st.error(f"Another holding is already shown as {new_label}.")
+        return
+    for item in items:
+        if item["symbol"] == symbol:
+            item["label"] = new_label
+    save_watchlist(items)
+    st.success(f"{symbol} is now shown as {new_label}.")
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
