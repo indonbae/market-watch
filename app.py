@@ -1,4 +1,5 @@
 import datetime as dt
+import html
 import json
 from pathlib import Path
 
@@ -280,6 +281,132 @@ def history_section(
         with (left if i % 2 == 0 else right):
             st.caption(name)
             line_zoom(chart, 240)
+
+
+# ---------- Market movers (most active, gainers, losers) ----------
+MOVERS_COUNT = 5
+MOVER_VIEWS = ["Most active", "Top gainers", "Top losers"]
+# Yahoo predefined stock screens for each view
+STOCK_SCREENS = {"Most active": "most_actives", "Top gainers": "day_gainers", "Top losers": "day_losers"}
+# (sort field, ascending) for the ETF screen of each view
+ETF_SORTS = {
+    "Most active": ("dayvolume", False),
+    "Top gainers": ("percentchange", False),
+    "Top losers": ("percentchange", True),
+}
+
+
+def _mover_rows(quotes: list) -> list:
+    rows = []
+    for q in quotes[:MOVERS_COUNT]:
+        if not q.get("symbol") or q.get("regularMarketPrice") is None:
+            continue
+        rows.append({
+            "symbol": q["symbol"],
+            "name": q.get("shortName") or q.get("longName") or q["symbol"],
+            "price": float(q.get("regularMarketPrice") or 0),
+            "change": float(q.get("regularMarketChange") or 0),
+            "pct": float(q.get("regularMarketChangePercent") or 0),
+            "volume": int(q.get("regularMarketVolume") or 0),
+        })
+    return rows
+
+
+@st.cache_data(ttl=REFRESH_SECONDS)
+def fetch_stock_movers(view: str):
+    """Top US stocks for the view from Yahoo's predefined screens; None on failure."""
+    try:
+        return _mover_rows(yf.screen(STOCK_SCREENS[view], count=MOVERS_COUNT).get("quotes", []))
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=REFRESH_SECONDS)
+def fetch_etf_movers(view: str):
+    """Top US ETFs for the view from Yahoo's ETF screener; None on failure.
+
+    A minimum volume and price keeps thinly traded ETFs out of the gainers and losers.
+    """
+    ETFQuery = getattr(yf, "ETFQuery", None)  # added in yfinance 0.2.55
+    if ETFQuery is None:
+        return None
+    min_volume = 1_000_000 if view == "Most active" else 200_000
+    query = ETFQuery("and", [
+        ETFQuery("eq", ["region", "us"]),
+        ETFQuery("gte", ["intradayprice", 5]),
+        ETFQuery("gt", ["dayvolume", min_volume]),
+    ])
+    field, ascending = ETF_SORTS[view]
+    try:
+        resp = yf.screen(query, size=MOVERS_COUNT, sortField=field, sortAsc=ascending)
+        return _mover_rows(resp.get("quotes", []))
+    except Exception:
+        return None
+
+
+def _fmt_volume(v: int) -> str:
+    for size, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if v >= size:
+            return f"{v / size:.1f}{suffix}"
+    return f"{v:,}"
+
+
+def movers_table(title: str, rows):
+    """Small HTML table so it follows the Light/Dark palette."""
+    p = current_palette()
+    st.markdown(f"**{title}**")
+    if rows is None:
+        st.caption("Data unavailable right now.")
+        return
+    if not rows:
+        st.caption("Nothing matches this screen yet today.")
+        return
+    up, down = "#16a34a", "#e5484d"
+    cell = f"padding:6px 8px;border-bottom:1px solid {p['grid']};"
+    head = (
+        f"<tr style='color:{p['muted']};font-size:0.8rem;text-align:right'>"
+        f"<th style='{cell}text-align:left'>Symbol</th><th style='{cell}'>Price</th>"
+        f"<th style='{cell}'>Change</th><th style='{cell}'>% Chg</th>"
+        f"<th style='{cell}'>Volume</th></tr>"
+    )
+    body = ""
+    for r in rows:
+        colour = up if r["change"] > 0 else down if r["change"] < 0 else p["muted"]
+        name = html.escape(r["name"])
+        body += (
+            f"<tr style='text-align:right'>"
+            f"<td style='{cell}text-align:left;max-width:200px'>"
+            f"<b>{html.escape(r['symbol'])}</b><br>"
+            f"<span title='{name}' style='color:{p['muted']};font-size:0.75rem;display:block;"
+            f"overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>{name}</span></td>"
+            f"<td style='{cell}'>{r['price']:,.2f}</td>"
+            f"<td style='{cell}color:{colour}'>{r['change']:+,.2f}</td>"
+            f"<td style='{cell}color:{colour}'>{r['pct']:+.2f}%</td>"
+            f"<td style='{cell}'>{_fmt_volume(r['volume'])}</td></tr>"
+        )
+    st.markdown(
+        f"<table style='width:100%;border-collapse:collapse;color:{p['text']};"
+        f"font-size:0.9rem;border:none'>{head}{body}</table>",
+        unsafe_allow_html=True,
+    )
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def market_movers():
+    st.subheader("Market Movers")
+    view = st.radio(
+        "Movers", MOVER_VIEWS, horizontal=True, key="movers_view", label_visibility="collapsed"
+    )
+    left, right = st.columns(2)
+    with left:
+        movers_table(f"Stocks · {view.lower()}", fetch_stock_movers(view))
+    with right:
+        movers_table(f"ETFs · {view.lower()}", fetch_etf_movers(view))
+    st.caption(
+        f"Top {MOVERS_COUNT} US-listed stocks (market cap $2B+) and ETFs by "
+        + ("share volume" if view == "Most active" else "% change vs. the previous close")
+        + f" · refreshes every {REFRESH_SECONDS}s · data via Yahoo Finance, may be delayed"
+    )
 
 
 # ---------- Watchlist (user-added stocks and mutual funds) ----------
@@ -719,6 +846,8 @@ if page == "Market Indices":
         st.info("Select at least one index in the sidebar.")
     else:
         live_dashboard(tuple(selected))
+        st.divider()
+        market_movers()
         st.divider()
         history_section(selected, sorted(ma_windows))
 else:
