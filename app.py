@@ -326,22 +326,37 @@ def fetch_etf_movers(view: str):
     """Top US ETFs for the view from Yahoo's ETF screener; None on failure.
 
     A minimum volume and price keeps thinly traded ETFs out of the gainers and losers.
+    Yahoo sometimes rejects or empties a sort on today's volume (often after hours),
+    so "Most active" falls back to the last session's volume, then the 3-month average.
     """
     ETFQuery = getattr(yf, "ETFQuery", None)  # added in yfinance 0.2.55
     if ETFQuery is None:
+        print("ETF movers: this yfinance version has no ETFQuery; upgrade yfinance.")
         return None
     min_volume = 1_000_000 if view == "Most active" else 200_000
-    query = ETFQuery("and", [
-        ETFQuery("eq", ["region", "us"]),
-        ETFQuery("gte", ["intradayprice", 5]),
-        ETFQuery("gt", ["dayvolume", min_volume]),
-    ])
     field, ascending = ETF_SORTS[view]
-    try:
-        resp = yf.screen(query, size=MOVERS_COUNT, sortField=field, sortAsc=ascending)
-        return _mover_rows(resp.get("quotes", []))
-    except Exception:
-        return None
+    # (field to filter and sort volume on, sort field) for each attempt
+    attempts = [("dayvolume", field)]
+    if view == "Most active":
+        attempts += [("eodvolume", "eodvolume"), ("avgdailyvol3m", "avgdailyvol3m")]
+
+    failed = False
+    for volume_field, sort_field in attempts:
+        query = ETFQuery("and", [
+            ETFQuery("eq", ["region", "us"]),
+            ETFQuery("gte", ["intradayprice", 5]),
+            ETFQuery("gt", [volume_field, min_volume]),
+        ])
+        try:
+            resp = yf.screen(query, size=MOVERS_COUNT, sortField=sort_field, sortAsc=ascending)
+            rows = _mover_rows(resp.get("quotes", []))
+        except Exception as e:
+            print(f"ETF movers ({view}, sort={sort_field}) failed: {e!r}")
+            failed = True
+            continue
+        if rows:
+            return rows
+    return None if failed else []
 
 
 def _fmt_volume(v: int) -> str:
