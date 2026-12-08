@@ -323,25 +323,115 @@ def fetch_stock_movers(view: str):
 
 @st.cache_data(ttl=REFRESH_SECONDS)
 def fetch_etf_movers(view: str):
+    """Top US ETFs for the view; None if no source works.
+
+    Tries Yahoo's ETF screener first. If that fails or comes back empty, ranks a
+    fixed list of popular, heavily traded ETFs from their daily prices instead.
+    """
+    rows = _screen_etf_movers(view)
+    if rows:
+        return rows
+    fallback = _etf_universe_movers(view)
+    if fallback:
+        return fallback
+    return rows if rows is not None else fallback
+
+
+# Popular, heavily traded US ETFs used when the screener is unavailable
+ETF_UNIVERSE = {
+    "SPY": "SPDR S&P 500 ETF", "QQQ": "Invesco QQQ Trust", "IWM": "iShares Russell 2000 ETF",
+    "DIA": "SPDR Dow Jones Industrial Avg ETF", "VOO": "Vanguard S&P 500 ETF",
+    "IVV": "iShares Core S&P 500 ETF", "VTI": "Vanguard Total Stock Market ETF",
+    "TQQQ": "ProShares UltraPro QQQ", "SQQQ": "ProShares UltraPro Short QQQ",
+    "SOXL": "Direxion Daily Semiconductor Bull 3X", "SOXS": "Direxion Daily Semiconductor Bear 3X",
+    "SPXL": "Direxion Daily S&P 500 Bull 3X", "SPXS": "Direxion Daily S&P 500 Bear 3X",
+    "UVXY": "ProShares Ultra VIX Short-Term Futures", "SH": "ProShares Short S&P 500",
+    "XLF": "Financial Select Sector SPDR", "XLE": "Energy Select Sector SPDR",
+    "XLK": "Technology Select Sector SPDR", "XLV": "Health Care Select Sector SPDR",
+    "XLI": "Industrial Select Sector SPDR", "XLU": "Utilities Select Sector SPDR",
+    "XLP": "Consumer Staples Select Sector SPDR", "XLY": "Consumer Discret. Select Sector SPDR",
+    "SMH": "VanEck Semiconductor ETF", "ARKK": "ARK Innovation ETF",
+    "EEM": "iShares MSCI Emerging Markets ETF", "EFA": "iShares MSCI EAFE ETF",
+    "FXI": "iShares China Large-Cap ETF", "EWZ": "iShares MSCI Brazil ETF",
+    "TLT": "iShares 20+ Year Treasury Bond ETF", "HYG": "iShares iBoxx High Yield Corp Bond ETF",
+    "LQD": "iShares iBoxx Inv. Grade Corp Bond ETF", "BND": "Vanguard Total Bond Market ETF",
+    "GLD": "SPDR Gold Shares", "SLV": "iShares Silver Trust", "GDX": "VanEck Gold Miners ETF",
+    "USO": "United States Oil Fund", "KRE": "SPDR S&P Regional Banking ETF",
+    "IBIT": "iShares Bitcoin Trust", "TSLL": "Direxion Daily TSLA Bull 2X",
+}
+
+
+@st.cache_data(ttl=REFRESH_SECONDS)
+def _etf_universe_movers(view: str):
+    """Rank ETF_UNIVERSE by today's volume or % change; None on failure."""
+    try:
+        data = yf.download(
+            list(ETF_UNIVERSE), period="5d", interval="1d",
+            auto_adjust=False, progress=False, threads=True,
+        )
+        close, volume = data["Close"], data["Volume"]
+    except Exception as e:
+        print(f"ETF movers fallback failed: {e!r}")
+        return None
+    rows = []
+    for sym, name in ETF_UNIVERSE.items():
+        if sym not in close.columns:
+            continue
+        c, v = close[sym].dropna(), volume[sym].dropna()
+        if len(c) < 2 or v.empty:
+            continue
+        price, prev = float(c.iloc[-1]), float(c.iloc[-2])
+        rows.append({
+            "symbol": sym, "name": name, "price": price,
+            "change": price - prev, "pct": (price - prev) / prev * 100,
+            "volume": int(v.iloc[-1]),
+        })
+    if not rows:
+        return None
+    if view == "Most active":
+        rows.sort(key=lambda r: r["volume"], reverse=True)
+    else:
+        rows = [r for r in rows if r["volume"] >= 200_000]
+        rows.sort(key=lambda r: r["pct"], reverse=(view == "Top gainers"))
+        rows = [r for r in rows if (r["pct"] > 0 if view == "Top gainers" else r["pct"] < 0)]
+    return rows[:MOVERS_COUNT]
+
+
+def _screen_etf_movers(view: str):
     """Top US ETFs for the view from Yahoo's ETF screener; None on failure.
 
     A minimum volume and price keeps thinly traded ETFs out of the gainers and losers.
+    Yahoo sometimes rejects or empties a sort on today's volume (often after hours),
+    so "Most active" falls back to the last session's volume, then the 3-month average.
     """
     ETFQuery = getattr(yf, "ETFQuery", None)  # added in yfinance 0.2.55
     if ETFQuery is None:
+        print("ETF movers: this yfinance version has no ETFQuery; upgrade yfinance.")
         return None
     min_volume = 1_000_000 if view == "Most active" else 200_000
-    query = ETFQuery("and", [
-        ETFQuery("eq", ["region", "us"]),
-        ETFQuery("gte", ["intradayprice", 5]),
-        ETFQuery("gt", ["dayvolume", min_volume]),
-    ])
     field, ascending = ETF_SORTS[view]
-    try:
-        resp = yf.screen(query, size=MOVERS_COUNT, sortField=field, sortAsc=ascending)
-        return _mover_rows(resp.get("quotes", []))
-    except Exception:
-        return None
+    # (field to filter and sort volume on, sort field) for each attempt
+    attempts = [("dayvolume", field)]
+    if view == "Most active":
+        attempts += [("eodvolume", "eodvolume"), ("avgdailyvol3m", "avgdailyvol3m")]
+
+    failed = False
+    for volume_field, sort_field in attempts:
+        query = ETFQuery("and", [
+            ETFQuery("eq", ["region", "us"]),
+            ETFQuery("gte", ["intradayprice", 5]),
+            ETFQuery("gt", [volume_field, min_volume]),
+        ])
+        try:
+            resp = yf.screen(query, size=MOVERS_COUNT, sortField=sort_field, sortAsc=ascending)
+            rows = _mover_rows(resp.get("quotes", []))
+        except Exception as e:
+            print(f"ETF movers ({view}, sort={sort_field}) failed: {e!r}")
+            failed = True
+            continue
+        if rows:
+            return rows
+    return None if failed else []
 
 
 def _fmt_volume(v: int) -> str:
@@ -513,19 +603,31 @@ def label_of(item: dict) -> str:
     return item.get("label") or item["symbol"]
 
 
-def load_watchlist() -> list:
+def parse_watchlist(text: str) -> list:
+    """Watchlist entries from watchlist.json text; raises ValueError if it isn't one."""
     try:
-        data = json.loads(WATCHLIST_FILE.read_text())
-        return [
+        data = json.loads(text)
+        items = [
             {
                 "symbol": str(d["symbol"]).upper(),
                 "label": str(d.get("label") or d["symbol"]).upper(),
-                "type": d.get("type", "Stock"),
+                "type": d.get("type") if d.get("type") in ASSET_TYPES else "Stock",
             }
             for d in data
             if d.get("symbol")
         ]
-    except (FileNotFoundError, json.JSONDecodeError, TypeError, KeyError, AttributeError):
+    except (json.JSONDecodeError, TypeError, KeyError, AttributeError) as e:
+        raise ValueError("Not a watchlist backup file.") from e
+    return items
+
+
+def load_watchlist() -> list:
+    # On Streamlit Community Cloud this file is wiped whenever the app redeploys
+    # (a new app.py pushed to GitHub) or wakes from sleep, unless watchlist.json
+    # is committed to the GitHub repo next to app.py. Commit a backup to keep it.
+    try:
+        return parse_watchlist(WATCHLIST_FILE.read_text())
+    except (OSError, ValueError):
         return []
 
 
@@ -610,6 +712,44 @@ def watchlist_controls():
             st.rerun()
 
         edit_display_names()
+
+    backup_restore()
+
+
+def backup_restore():
+    """Download the watchlist as watchlist.json, or load one back in.
+
+    The hosted app forgets the list on every redeploy, so keep a backup and
+    commit it to the GitHub repo next to app.py to make it the starting list.
+    """
+    with st.expander("Back up or restore watchlist"):
+        st.caption(
+            "The online app loses its saved list whenever it is updated or restarted. "
+            "Download a backup after changes, and upload **watchlist.json** to your "
+            "GitHub repo next to app.py so every update starts with your list."
+        )
+        if st.session_state.watchlist:
+            st.download_button(
+                "Download watchlist.json",
+                json.dumps(st.session_state.watchlist, indent=2),
+                file_name="watchlist.json",
+                mime="application/json",
+            )
+        uploaded = st.file_uploader("Restore from a backup", type="json", key="watch_restore")
+        if uploaded is not None and st.button("Replace my watchlist with this backup"):
+            try:
+                items = parse_watchlist(uploaded.getvalue().decode("utf-8-sig"))
+            except (ValueError, UnicodeDecodeError):
+                st.error("That file isn't a watchlist backup.")
+                return
+            if not items:
+                st.error("That backup has no holdings in it.")
+                return
+            st.session_state.watchlist = items
+            st.session_state.pop("watch_hidden", None)
+            st.session_state.pop("hist_hidden", None)
+            save_watchlist(items)
+            flash(f"Restored {len(items)} holdings from the backup.")
 
 
 def edit_display_names():
