@@ -291,23 +291,31 @@ def quote_card(label: str, price: float, change: float, pct: float, decimals: in
     )
 
 
-def korean_card(name: str, q: dict):
-    """Index card in the Korean colour scheme: tinted panel, accent bar, red-up / blue-down."""
+def accent_card(name: str, q: dict, accent: str, badge: str, currency: str, place: str,
+                up: str = UP_COLOR, down: str = DOWN_COLOR):
+    """Index card with a tinted panel, accent bar, exchange badge and session line."""
     p = current_palette()
-    accent = KOREAN_COLORS[name]
     session = _session_date(q)
-    session_txt = f" · Seoul session {session:%a %b} {session.day}" if session else ""
+    session_txt = f" · {place} session {session:%a %b} {session.day}" if session else ""
     st.markdown(
         f"<div style='border-left:4px solid {accent};background:{accent}1f;"
         f"border-radius:6px;padding:6px 12px;margin-bottom:4px'>"
-        f"<div style='font-size:0.875rem;color:{p['text']}'>{html.escape(name)} "
+        f"<div style='font-size:0.875rem;color:{p['text']};white-space:nowrap;overflow:hidden;"
+        f"text-overflow:ellipsis'>{html.escape(name)} "
         f"<span style='background:{accent};color:#fff;font-size:0.65rem;font-weight:600;"
-        f"padding:1px 6px;border-radius:8px;vertical-align:middle'>KRX</span></div>"
+        f"padding:1px 6px;border-radius:8px;vertical-align:middle'>{html.escape(badge)}</span></div>"
         f"<div style='font-size:2.1rem;line-height:1.25;color:{p['text']}'>{q['price']:,.2f}</div>"
-        + change_html(q["change"], q["pct"], up=KOREAN_UP, down=KOREAN_DOWN)
-        + f"<div style='font-size:0.75rem;color:{p['muted']}'>KRW{session_txt}</div></div>",
+        + change_html(q["change"], q["pct"], up=up, down=down)
+        + f"<div style='font-size:0.75rem;color:{p['muted']};white-space:nowrap'>"
+        f"{currency}{session_txt}</div></div>",
         unsafe_allow_html=True,
     )
+
+
+def korean_card(name: str, q: dict):
+    """Index card in the Korean colour scheme: tinted panel, accent bar, red-up / blue-down."""
+    accent_card(name, q, KOREAN_COLORS[name], "KRX", "KRW", "Seoul",
+                up=KOREAN_UP, down=KOREAN_DOWN)
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
@@ -1546,18 +1554,21 @@ def fx_picker():
 # local time and its currency. Index names must match INDICES.
 REGIONS = {
     "US": {
-        "flag": "🇺🇸", "title": "United States", "exchange": "NYSE · Nasdaq",
+        "title": "United States", "exchange": "NYSE · Nasdaq",
+        "badge": "NYSE", "place": "New York",
         "indices": ["S&P 500", "Dow Jones", "NASDAQ Composite", "Russell 2000"],
         "tz": "America/New_York", "open": (9, 30), "close": (16, 0), "currency": "USD",
     },
     "Canada": {
-        "flag": "🇨🇦", "title": "Canada", "exchange": "TSX · TSXV",
-        "indices": ["S&P/TSX Composite", "S&P/TSX Venture"],
+        "title": "Canada", "exchange": "TSX · TSXV",
+        "badge": "TSX", "place": "Toronto",
+        "indices": ["S&P/TSX Composite", "S&P/TSX SmallCap", "S&P/TSX Venture"],
         "tz": "America/Toronto", "open": (9, 30), "close": (16, 0), "currency": "CAD",
     },
     "Korea": {
-        "flag": "🇰🇷", "title": "South Korea", "exchange": "KRX",
-        "indices": ["KOSPI", "KOSDAQ"],
+        "title": "South Korea", "exchange": "KRX",
+        "badge": "KRX", "place": "Seoul",
+        "indices": ["KOSPI", "KOSPI Large Cap", "KOSPI Mid Cap", "KOSPI Small Cap", "KOSDAQ"],
         "tz": "Asia/Seoul", "open": (9, 0), "close": (15, 30), "currency": "KRW",
     },
 }
@@ -1583,6 +1594,43 @@ BELLWETHERS = {
 }
 OVERVIEW_PERIODS = ["1W", "1M", "3M", "YTD", "1Y", "3Y", "5Y"]
 OVERVIEW_CURRENCIES = ["Local currency", "Canadian dollars"]
+
+
+_FLAG_SVGS = {
+    # Simple drawn flags: Windows shows flag emoji as letters ("US", "CA", "KR")
+    "US": (
+        "<rect width='20' height='14' fill='#fff'/>"
+        + "".join(f"<rect y='{y}' width='20' height='1.08' fill='#b22234'/>"
+                  for y in (0, 2.15, 4.3, 6.46, 8.62, 10.77, 12.92))
+        + "<rect width='9' height='7.54' fill='#3c3b6e'/>"
+    ),
+    "Canada": (
+        "<rect width='20' height='14' fill='#fff'/>"
+        "<rect width='5' height='14' fill='#d52b1e'/><rect x='15' width='5' height='14' fill='#d52b1e'/>"
+        "<path d='M10 2.5l1 2 1.5-.6-.5 2.8 1.6-.7-.4 1.7-2.2 1.1.4 2.2h-.8l-.3 1.9h-.6l-.3-1.9h-.8l.4-2.2"
+        "-2.2-1.1-.4-1.7 1.6.7-.5-2.8 1.5.6z' fill='#d52b1e'/>"
+    ),
+    "Korea": (
+        "<rect width='20' height='14' fill='#fff'/>"
+        "<path d='M6.5 7a3.5 3.5 0 0 1 7 0z' fill='#cd2e3a'/>"
+        "<path d='M6.5 7a3.5 3.5 0 0 0 7 0z' fill='#0047a0'/>"
+        "<g stroke='#000' stroke-width='0.7'>"
+        "<path d='M2 2.5l2 -1.3M2.4 3.3l2 -1.3M2.8 4.1l2 -1.3'/>"
+        "<path d='M15.2 1.2l2 1.3M15.6 2l2 1.3M16 2.8l2 1.3'/>"
+        "<path d='M2 11.5l2 1.3M2.4 10.7l2 1.3M2.8 9.9l2 1.3'/>"
+        "<path d='M15.2 12.8l2 -1.3M15.6 12l2 -1.3M16 11.2l2 -1.3'/></g>"
+    ),
+}
+
+
+def flag_html(region: str, height: int = 14) -> str:
+    """A small inline flag for HTML snippets."""
+    width = round(height * 20 / 14)
+    return (
+        f"<svg width='{width}' height='{height}' viewBox='0 0 20 14' "
+        f"style='vertical-align:-2px;border-radius:2px;box-shadow:0 0 0 1px rgba(128,128,128,.4)'>"
+        f"{_FLAG_SVGS[region]}</svg>"
+    )
 
 
 def region_colors(region: str) -> tuple:
@@ -1696,7 +1744,7 @@ def returns_heatmap(levels: pd.DataFrame):
         last_region = region
         body += (
             f"<tr><td style='{cell}{top}text-align:left;white-space:nowrap'>"
-            f"{REGIONS[region]['flag']} {html.escape(n)}</td>"
+            f"{flag_html(region)}&nbsp; {html.escape(n)}</td>"
         )
         for lab in OVERVIEW_PERIODS:
             v = table[n][lab]
@@ -1720,7 +1768,7 @@ def returns_heatmap(levels: pd.DataFrame):
 def _compact_quote_row(name: str, q, up: str, down: str, inverse: bool = False) -> str:
     """One line of a region card: name, level and day change."""
     p = current_palette()
-    cell = "padding:3px 0;"
+    cell = "padding:3px 0;white-space:nowrap;border:none;background:transparent;"
     if q is None:
         return (f"<tr><td style='{cell}'>{html.escape(name)}</td>"
                 f"<td colspan=2 style='{cell}text-align:right;color:{p['muted']}'>N/A</td></tr>")
@@ -1745,44 +1793,55 @@ def overview_scorecards():
     names = tuple(n for r in REGIONS.values() for n in r["indices"]) + ("VIX (Volatility)",)
     quotes, fetched_at = fetch_quotes(names)
     p = current_palette()
+
+    def extra_rows(region):
+        """The region's other indices (plus the VIX for the US) listed under the chart."""
+        rows = [(n, quotes.get(n), False) for n in REGIONS[region]["indices"][1:]]
+        if region == "US":
+            # A rising VIX means rising fear, so its colours are flipped
+            rows.append(("VIX", quotes.get("VIX (Volatility)"), True))
+        return rows
+
+    # Every box gets the same number of rows so the three boxes are the same height
+    n_rows = max(len(extra_rows(region)) for region in REGIONS)
+    blank = "<tr><td style='padding:3px 0;border:none' colspan=3>&nbsp;</td></tr>"
+
     cols = st.columns(len(REGIONS))
     for col, (region, r) in zip(cols, REGIONS.items()):
         up, down = region_colors(region)
         is_open, status = market_status(region)
-        badge = UP_COLOR if is_open else p["muted"]
+        dot = UP_COLOR if is_open else p["muted"]
         with col, st.container(border=True):
             st.markdown(
-                f"<div style='font-size:1.25rem;font-weight:600;color:{p['text']}'>"
-                f"{r['flag']} {r['title']}</div>"
-                f"<div style='font-size:0.78rem;color:{p['muted']};margin-bottom:6px'>"
-                f"<span style='color:{badge}'>●</span> {status} · {r['exchange']}</div>",
+                f"<div style='font-size:1.25rem;font-weight:600;color:{p['text']};"
+                f"white-space:nowrap'>{flag_html(region, 18)}&nbsp; {r['title']}</div>"
+                f"<div style='font-size:0.78rem;color:{p['muted']};margin-bottom:6px;"
+                f"white-space:nowrap;overflow:hidden;text-overflow:ellipsis' "
+                f"title='{html.escape(status)} · {html.escape(r['exchange'])}'>"
+                f"<span style='color:{dot}'>●</span> {status} · {r['exchange']}</div>",
                 unsafe_allow_html=True,
             )
             lead = r["indices"][0]
             q = quotes.get(lead)
             if q is None:
                 st.metric(lead, "N/A")
-            elif is_korean(lead):
-                korean_card(lead, q)
             else:
-                quote_card(lead, q["price"], q["change"], q["pct"])
+                accent_card(lead, q, index_color(lead), r["badge"], r["currency"], r["place"],
+                            up=up, down=down)
             if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty:
                 line_zoom(q["series"].to_frame("Price"), 110, color_map={"Price": index_color(lead)})
+            else:
+                st.markdown("<div style='height:110px'></div>", unsafe_allow_html=True)
 
-            extra = [(n, quotes.get(n), False) for n in r["indices"][1:]]
-            if region == "US":
-                # A rising VIX means rising fear, so its colours are flipped
-                extra.append(("VIX", quotes.get("VIX (Volatility)"), True))
+            rows = extra_rows(region)
             st.markdown(
                 f"<table style='width:100%;border-collapse:collapse;border:none;"
                 f"font-size:0.85rem;color:{p['text']}'>"
-                + "".join(_compact_quote_row(n, eq, up, down, inv) for n, eq, inv in extra)
+                + "".join(_compact_quote_row(n, eq, up, down, inv) for n, eq, inv in rows)
+                + blank * (n_rows - len(rows))
                 + "</table>",
                 unsafe_allow_html=True,
             )
-            session = _session_date(q)
-            if session and not is_korean(lead):  # the Korean card shows its own date
-                st.caption(f"{r['currency']} · session {session:%a %b} {session.day}")
     st.caption(
         f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every {REFRESH_SECONDS}s · "
         "open/closed uses regular hours and doesn't know about holidays · "
@@ -1867,7 +1926,7 @@ def overview_bellwethers():
         up, down = region_colors(region)
         with col:
             movers_table(
-                f"{r['flag']} {r['title']} · {r['currency']}", fetch_bellwethers(region),
+                f"{r['title']} · {r['currency']}", fetch_bellwethers(region),
                 up=up, down=down, decimals=0 if r["currency"] == "KRW" else 2,
             )
     st.caption(
@@ -1881,7 +1940,7 @@ def overview_news():
     cols = st.columns(len(REGIONS))
     for col, (region, r) in zip(cols, REGIONS.items()):
         with col:
-            st.markdown(f"**{r['flag']} {r['title']}**")
+            st.markdown(f"**{r['title']}**")
             items = [{**it, "topics": [region]} for it in fetch_topic_news(region)[:4]]
             if items:
                 news_list(items)
