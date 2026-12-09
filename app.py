@@ -256,7 +256,9 @@ def live_dashboard(names: tuple):
                     delta_color="inverse" if "VIX" in name else "normal",
                 )
                 if isinstance(q["series"], pd.Series) and not q["series"].empty:
-                    line_zoom(q["series"].to_frame("Price"), 100)
+                    # Same colour as this index in the Historical Performance charts
+                    line_zoom(q["series"].to_frame("Price"), 100,
+                              color_map={"Price": index_color(name)})
     st.caption(
         f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{REFRESH_SECONDS}s · data via Yahoo Finance, may be delayed ~15 min"
@@ -291,7 +293,7 @@ def period_start(label: str, end: pd.Timestamp) -> pd.Timestamp:
 
 def history_section(
     selected: list, ma_windows: list, symbols: dict = None, key: str = "idx", chooser=None,
-    transform=None, levels_title: str = "Index levels",
+    transform=None, levels_title: str = "Index levels", colors: dict = None,
 ):
     """Historical performance for `selected` names.
 
@@ -299,9 +301,13 @@ def history_section(
     keeps the widgets separate when the section appears on more than one page.
     `chooser`, if given, draws a picker under the heading and returns the names to show.
     `transform`, if given, reshapes the fetched history (e.g. flips exchange rates).
+    `colors`, if given, pins a colour to each name (used on the currency page).
     """
     is_index_page = symbols is None
     symbols = symbols if symbols is not None else INDICES
+    if is_index_page and colors is None:
+        # Each index keeps its fixed colour in every chart, matching its live card
+        colors = {n: index_color(n) for n in INDICES}
     st.subheader("Historical Performance")
     if chooser is not None:
         selected = chooser()
@@ -357,7 +363,11 @@ def history_section(
     # On the indices page each index keeps a fixed colour; Korean ones use their own scheme
     line_zoom(
         rebased, 350,
-        color_map={n: index_color(n) for n in rebased.columns} if is_index_page else None,
+        color_map=(
+            {n: index_color(n) for n in rebased.columns} if is_index_page
+            else {n: colors[n] for n in rebased.columns if n in colors} if colors
+            else None
+        ),
     )
 
     # Individual charts with optional moving averages
@@ -385,6 +395,13 @@ def history_section(
                 colors.update({c: KOREAN_MA_COLORS[j % len(KOREAN_MA_COLORS)]
                                for j, c in enumerate(ma_cols)})
                 line_zoom(chart, 240, color_map=colors)
+            elif colors and name in colors:
+                # Price line in the series' own colour, moving averages in neutral tones
+                st.caption(name)
+                line_colors = {"Price": colors[name]}
+                line_colors.update({c: KOREAN_MA_COLORS[j % len(KOREAN_MA_COLORS)]
+                                    for j, c in enumerate(c for c in chart.columns if c != "Price")})
+                line_zoom(chart, 240, color_map=line_colors)
             else:
                 st.caption(name)
                 line_zoom(chart, 240)
@@ -1263,7 +1280,14 @@ DEFAULT_FX = ["USD", "MXN", "EUR", "KRW"]
 FX_DIRECTIONS = ["1 CAD = ? foreign", "Foreign = ? CAD"]
 # Small-value currencies are quoted per 100 or 1,000 units when shown in CAD
 FX_UNITS = {"JPY": 100, "KRW": 1000, "INR": 100}
-FX_COLORS = {"KRW": KOREAN_COLORS["KOSPI"]}  # won keeps the Korean accent colour
+# One fixed colour per currency, used by the live cards and every history chart,
+# so a currency keeps its colour whichever others are picked
+FX_COLORS = {
+    "USD": "#e74c3c", "EUR": "#4c9be8", "MXN": "#50c878", "KRW": "#f5a623",
+    "JPY": "#9b59b6", "GBP": "#1abc9c", "CNY": "#f06292", "HKD": "#ff7043",
+    "AUD": "#f1c40f", "NZD": "#26a69a", "CHF": "#95a5a6", "INR": "#a1887f",
+    "SGD": "#5c6bc0", "SEK": "#00bcd4", "NOK": "#cddc39",
+}
 
 
 def fx_symbol(code: str) -> str:
@@ -1312,7 +1336,7 @@ def fetch_fx_quotes(codes: tuple):
 @st.fragment(run_every=REFRESH_SECONDS)
 def fx_dashboard(codes: tuple, cad_based: bool):
     quotes, fetched_at = fetch_fx_quotes(codes)
-    st.subheader("Live rates")
+    st.subheader("Live Rates")
     note = (
         "Daily change is against the previous close. Green = Canadian dollar stronger, "
         "red = weaker. Currencies trade around the clock on weekdays."
@@ -1349,7 +1373,7 @@ def fx_dashboard(codes: tuple, cad_based: bool):
                     series = fx_convert(q["series"], code, cad_based)
                     line_zoom(
                         series.to_frame("Rate"), 100,
-                        color_map={"Rate": FX_COLORS[code]} if code in FX_COLORS else None,
+                        color_map={"Rate": FX_COLORS[code]},
                     )
     st.caption(
         f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
@@ -1375,6 +1399,7 @@ def fx_page(codes: list, cad_based: bool, ma_windows: list):
         [fx_pair(c, cad_based) for c in codes], ma_windows,
         symbols={c: fx_symbol(c) for c in codes}, key="fx",
         transform=to_display, levels_title="Exchange rates",
+        colors={fx_pair(c, cad_based): FX_COLORS[c] for c in codes},
     )
 
 
