@@ -16,9 +16,13 @@ INDICES = {
     "S&P 500": "^GSPC",
     "S&P/TSX Composite": "^GSPTSE",
     "S&P/TSX Venture": "^SPCDNX",
+    "S&P/TSX SmallCap": "^SPTSES",
     "Russell 2000": "^RUT",
     "VIX (Volatility)": "^VIX",
     "KOSPI": "^KS11",
+    "KOSPI Large Cap": "KOSPI-2.KS",   # Yahoo: "KOSPI LargeSize Index"
+    "KOSPI Mid Cap": "KOSPI-3.KS",     # Yahoo: "KOSPI MediumSize Index"
+    "KOSPI Small Cap": "KOSPI-4.KS",   # Yahoo: "KOSPI SmallSize Index"
     "KOSDAQ": "^KQ11",
 }
 DEFAULT_SELECTION = [
@@ -41,7 +45,10 @@ SERIES_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#e74c3c", "#9b59b6", "#1abc9c
 # ---------- South Korean indices: their own colour scheme ----------
 # Line/accent colours: magenta for KOSPI (kept clear of S&P/TSX Composite's red)
 # and indigo for KOSDAQ, both outside the palette used for every other index.
-KOREAN_COLORS = {"KOSPI": "#e040fb", "KOSDAQ": "#6b74e0"}
+KOREAN_COLORS = {
+    "KOSPI": "#e040fb", "KOSDAQ": "#6b74e0",
+    "KOSPI Large Cap": "#ff6ec7", "KOSPI Mid Cap": "#00b8d4", "KOSPI Small Cap": "#9ccc65",
+}
 KOREAN_INDICES = set(KOREAN_COLORS)
 # Korean markets show gains in red and losses in blue (the reverse of North America).
 # Set KOREAN_UP_IS_RED = False to use green/red like the other cards.
@@ -58,6 +65,7 @@ OTHER_INDEX_COLORS = {
     "S&P 500": "#9b59b6",            # purple
     "S&P/TSX Composite": "#ff3b30",  # Canadian red
     "S&P/TSX Venture": "#a1887f",    # brown
+    "S&P/TSX SmallCap": "#b71c1c",   # dark red, next to the Composite's Canadian red
     "Russell 2000": "#f1c40f",       # yellow
     "VIX (Volatility)": "#95a5a6",   # grey
 }
