@@ -171,22 +171,46 @@ def line_zoom(df: pd.DataFrame, height: int, color_map: dict = None):
 
 
 # ---------- Live quotes ----------
+def yahoo_quote(symbol: str) -> dict:
+    """Price and daily change the way Yahoo Finance's own pages show them.
+
+    yfinance's fast_info["previous_close"] is NOT the official close: it is the last
+    1-hour bar of the previous day, pre/post-market included, so the change could be
+    off by tens of points (e.g. Dow -1.04 here vs. -62.79 on Yahoo). Its last_price
+    comes from the daily bar, which can lag an index's final close. Yahoo's pages use
+    the regular-market price and the official previous close, which the 1-day chart's
+    metadata carries, so read them from there.
+    """
+    ticker = yf.Ticker(symbol)
+    intraday = ticker.history(period="1d", interval="5m")["Close"]
+    try:
+        meta = ticker.history_metadata or {}
+    except Exception:
+        meta = {}
+    price = meta.get("regularMarketPrice")
+    prev = meta.get("previousClose") or meta.get("chartPreviousClose")
+    if price is None or prev is None:
+        # Fallback: the official close from daily bars, never the hourly previous_close
+        info = ticker.fast_info
+        if price is None:
+            price = info["last_price"]
+        if prev is None:
+            prev = info["regular_market_previous_close"]
+    price, prev = float(price), float(prev)
+    return {
+        "price": price,
+        "change": price - prev,
+        "pct": (price - prev) / prev * 100,
+        "series": intraday,
+    }
+
+
 @st.cache_data(ttl=REFRESH_SECONDS)
 def fetch_quotes(names: tuple):
     results = {}
     for name in names:
         try:
-            ticker = yf.Ticker(INDICES[name])
-            info = ticker.fast_info
-            price = float(info["last_price"])
-            prev = float(info["previous_close"])
-            intraday = ticker.history(period="1d", interval="5m")["Close"]
-            results[name] = {
-                "price": price,
-                "change": price - prev,
-                "pct": (price - prev) / prev * 100,
-                "series": intraday,
-            }
+            results[name] = yahoo_quote(INDICES[name])
         except Exception:
             results[name] = None
     return results, dt.datetime.now()
@@ -664,16 +688,8 @@ def market_movers():
 
 # ---------- Watchlist (user-added stocks and mutual funds) ----------
 def _stock_quote(symbol: str) -> dict:
-    """Live price vs. previous close, plus today's 5-minute series."""
-    ticker = yf.Ticker(symbol)
-    info = ticker.fast_info
-    price = float(info["last_price"])
-    prev = float(info["previous_close"])
-    series = ticker.history(period="1d", interval="5m")["Close"]
-    return {
-        "price": price, "change": price - prev,
-        "pct": (price - prev) / prev * 100, "series": series,
-    }
+    """Live price vs. the official previous close, plus today's 5-minute series."""
+    return yahoo_quote(symbol)
 
 
 def _fund_quote(symbol: str) -> dict:
