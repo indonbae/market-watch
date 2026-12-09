@@ -1,6 +1,7 @@
 import datetime as dt
 import html
 import json
+import re
 from pathlib import Path
 
 import altair as alt
@@ -17,6 +18,8 @@ INDICES = {
     "S&P/TSX Venture": "^SPCDNX",
     "Russell 2000": "^RUT",
     "VIX (Volatility)": "^VIX",
+    "KOSPI": "^KS11",
+    "KOSDAQ": "^KQ11",
 }
 DEFAULT_SELECTION = [
     "Dow Jones", "NASDAQ Composite", "NASDAQ 100", "S&P 500", "S&P/TSX Composite"
@@ -34,6 +37,32 @@ PALETTES = {
     },
 }
 SERIES_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#e74c3c", "#9b59b6", "#1abc9c", "#e67e22", "#f06292"]
+
+# ---------- South Korean indices: their own colour scheme ----------
+# Line/accent colours drawn from the Taegukgi (raspberry red and indigo blue),
+# kept out of the palette used for every other index so they stand apart.
+KOREAN_COLORS = {"KOSPI": "#d6336c", "KOSDAQ": "#6b74e0"}
+KOREAN_INDICES = set(KOREAN_COLORS)
+# Korean markets show gains in red and losses in blue (the reverse of North America).
+# Set KOREAN_UP_IS_RED = False to use green/red like the other cards.
+KOREAN_UP_IS_RED = True
+KOREAN_UP, KOREAN_DOWN = ("#e0313f", "#2f6fdb") if KOREAN_UP_IS_RED else ("#16a34a", "#e5484d")
+KOREAN_MA_COLORS = ["#f2c94c", "#9aa5b1", "#7fd1b9", "#c9a7f0"]
+# Colours for the other indices, minus the reds/pinks so nothing looks Korean by accident
+OTHER_INDEX_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#9b59b6", "#1abc9c", "#e67e22", "#f1c40f", "#95a5a6"]
+
+
+def is_korean(name: str) -> bool:
+    return name in KOREAN_INDICES
+
+
+def index_color(name: str) -> str:
+    """A fixed colour per index, so each one looks the same in every chart."""
+    if is_korean(name):
+        return KOREAN_COLORS[name]
+    others = [n for n in INDICES if not is_korean(n)]
+    pos = others.index(name) if name in others else 0
+    return OTHER_INDEX_COLORS[pos % len(OTHER_INDEX_COLORS)]
 
 PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
 PERIOD_OPTIONS = ["1M", "3M", "6M", "YTD", "TTM (1Y)", "3Y", "5Y", "Custom"]
@@ -83,8 +112,11 @@ div[data-baseweb="calendar"] * {{ color: {p['text']}; }}
     )
 
 
-def line_zoom(df: pd.DataFrame, height: int):
-    """Line chart whose y-axis fits the data instead of starting at zero."""
+def line_zoom(df: pd.DataFrame, height: int, color_map: dict = None):
+    """Line chart whose y-axis fits the data instead of starting at zero.
+
+    `color_map` (series name -> colour) pins colours; otherwise SERIES_COLORS is used.
+    """
     p = current_palette()
     data = df.copy()
     data.index.name = "Date"
@@ -94,6 +126,11 @@ def line_zoom(df: pd.DataFrame, height: int):
         .dropna()
     )
     multi = data["Series"].nunique() > 1
+    if color_map:
+        names = [c for c in df.columns if c in color_map]
+        color_scale = alt.Scale(domain=names, range=[color_map[c] for c in names])
+    else:
+        color_scale = alt.Scale(range=SERIES_COLORS)
     chart = (
         alt.Chart(data)
         .mark_line()
@@ -103,7 +140,7 @@ def line_zoom(df: pd.DataFrame, height: int):
             color=alt.Color(
                 "Series:N",
                 title=None,
-                scale=alt.Scale(range=SERIES_COLORS),
+                scale=color_scale,
                 legend=alt.Legend(orient="bottom") if multi else None,
             ),
             tooltip=["Date:T", "Series:N", alt.Tooltip("Value:Q", format=",.2f")],
@@ -142,19 +179,59 @@ def fetch_quotes(names: tuple):
     return results, dt.datetime.now()
 
 
+def _session_date(q):
+    """Trading date of a quote's intraday series (in the exchange's own time zone)."""
+    if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty:
+        return q["series"].index.max().date()
+    return None
+
+
+def korean_card(name: str, q: dict):
+    """Index card in the Korean colour scheme: tinted panel, accent bar, red-up / blue-down."""
+    p = current_palette()
+    accent = KOREAN_COLORS[name]
+    if q["change"] > 0:
+        colour, arrow = KOREAN_UP, "▲"
+    elif q["change"] < 0:
+        colour, arrow = KOREAN_DOWN, "▼"
+    else:
+        colour, arrow = p["muted"], ""
+    session = _session_date(q)
+    session_txt = f" · Seoul session {session:%a %b} {session.day}" if session else ""
+    st.markdown(
+        f"<div style='border-left:4px solid {accent};background:{accent}1f;"
+        f"border-radius:6px;padding:6px 12px;margin-bottom:4px'>"
+        f"<div style='font-size:0.875rem;color:{p['text']}'>{html.escape(name)} "
+        f"<span style='background:{accent};color:#fff;font-size:0.65rem;font-weight:600;"
+        f"padding:1px 6px;border-radius:8px;vertical-align:middle'>KRX</span></div>"
+        f"<div style='font-size:2.1rem;line-height:1.25;color:{p['text']}'>{q['price']:,.2f}</div>"
+        f"<div style='font-size:0.9rem;color:{colour}'>{arrow} {q['change']:+,.2f} "
+        f"({q['pct']:+.2f}%)</div>"
+        f"<div style='font-size:0.75rem;color:{p['muted']}'>KRW{session_txt}</div></div>",
+        unsafe_allow_html=True,
+    )
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def live_dashboard(names: tuple):
     quotes, fetched_at = fetch_quotes(names)
 
-    # Show the trading day the quotes belong to (the last session if the market is closed)
-    dates = [
-        q["series"].index.max().date()
-        for q in quotes.values()
-        if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty
-    ]
+    # Show the trading day the quotes belong to (the last session if the market is closed).
+    # Seoul is a day ahead of North America, so Korean sessions don't set the heading
+    # unless they're the only indices picked; their cards show their own date.
+    dates = [d for n, q in quotes.items() if not is_korean(n) and (d := _session_date(q))]
+    if not dates:
+        dates = [d for q in quotes.values() if (d := _session_date(q))]
     trade_date = max(dates) if dates else dt.date.today()
     st.subheader(f"{trade_date:%A}, {trade_date:%B} {trade_date.day}, {trade_date.year}")
-    st.caption("Daily change is measured against the previous close.")
+    note = "Daily change is measured against the previous close."
+    if any(is_korean(n) for n in names):
+        note += (
+            " Korean indices (KOSPI, KOSDAQ) use the Korean colour scheme"
+            + (": red = up, blue = down." if KOREAN_UP_IS_RED else ".")
+            + " They trade 9:00–15:30 Seoul time."
+        )
+    st.caption(note)
 
     items = list(quotes.items())
     for start in range(0, len(items), 4):
@@ -164,6 +241,12 @@ def live_dashboard(names: tuple):
                 if q is None:
                     st.metric(name, "N/A")
                     st.caption("Data unavailable")
+                    continue
+                if is_korean(name):
+                    korean_card(name, q)
+                    if isinstance(q["series"], pd.Series) and not q["series"].empty:
+                        line_zoom(q["series"].to_frame("Price"), 100,
+                                  color_map={"Price": KOREAN_COLORS[name]})
                     continue
                 st.metric(
                     name,
@@ -215,6 +298,7 @@ def history_section(
     keeps the widgets separate when the section appears on more than one page.
     `chooser`, if given, draws a picker under the heading and returns the names to show.
     """
+    is_index_page = symbols is None
     symbols = symbols if symbols is not None else INDICES
     st.subheader("Historical Performance")
     if chooser is not None:
@@ -266,7 +350,11 @@ def history_section(
     # Comparison chart, rebased to 0% at the start
     st.markdown("**Comparison (% change since start of period)**")
     rebased = (view / view.bfill().iloc[0] - 1) * 100
-    line_zoom(rebased, 350)
+    # On the indices page each index keeps a fixed colour; Korean ones use their own scheme
+    line_zoom(
+        rebased, 350,
+        color_map={n: index_color(n) for n in rebased.columns} if is_index_page else None,
+    )
 
     # Individual charts with optional moving averages
     st.markdown("**Index levels**" + (" with moving averages" if ma_windows else ""))
@@ -279,8 +367,23 @@ def history_section(
             chart[f"{w}-day MA"] = full_series.rolling(w).mean()
         chart = chart.loc[start:end]
         with (left if i % 2 == 0 else right):
-            st.caption(name)
-            line_zoom(chart, 240)
+            if is_index_page and is_korean(name):
+                accent = KOREAN_COLORS[name]
+                st.markdown(
+                    f"<span style='font-size:0.875rem;color:{accent};font-weight:600'>"
+                    f"{html.escape(name)}</span> "
+                    f"<span style='background:{accent};color:#fff;font-size:0.65rem;"
+                    f"padding:1px 6px;border-radius:8px'>KRX</span>",
+                    unsafe_allow_html=True,
+                )
+                ma_cols = [c for c in chart.columns if c != "Price"]
+                colors = {"Price": accent}
+                colors.update({c: KOREAN_MA_COLORS[j % len(KOREAN_MA_COLORS)]
+                               for j, c in enumerate(ma_cols)})
+                line_zoom(chart, 240, color_map=colors)
+            else:
+                st.caption(name)
+                line_zoom(chart, 240)
 
 
 # ---------- Market movers (most active, gainers, losers) ----------
@@ -947,8 +1050,215 @@ def watchlist_picker():
     )
 
 
+# ---------- Market news ----------
+NEWS_REFRESH_SECONDS = 300
+NEWS_MAX_AGE_DAYS = 7
+NEWS_SHOW = 40
+BREAKING_MINUTES = 60  # headlines newer than this get a "NEW" tag
+# Where each topic's headlines come from: Yahoo news for these symbols, plus Yahoo news search.
+NEWS_TOPICS = {
+    "US": {"tickers": ["^GSPC", "^DJI", "^IXIC", "SPY"], "queries": ["US stock market"]},
+    "Canada": {"tickers": ["^GSPTSE", "XIU.TO"], "queries": ["TSX stocks", "Canadian stocks"]},
+    "Korea": {"tickers": ["^KS11", "^KQ11", "EWY"], "queries": ["KOSPI", "KOSDAQ"]},
+    "AT&T": {"tickers": ["T"], "queries": ["AT&T stock"]},
+    "Cboe": {"tickers": ["CBOE"], "queries": ["Cboe Global Markets"]},
+}
+NEWS_TOPIC_COLORS = {
+    "US": "#4c9be8", "Canada": "#e67e22", "Korea": KOREAN_COLORS["KOSPI"],
+    "AT&T": "#1abc9c", "Cboe": "#9b59b6",
+}
+NEWS_STOCKS = {"AT&T": "T", "Cboe": "CBOE"}  # quote strip at the top of the page
+
+
+def _news_time(value):
+    """Publish time as a UTC Timestamp from Yahoo's ISO string or epoch seconds."""
+    if value in (None, ""):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            return pd.Timestamp(value, unit="s", tz="UTC")
+        ts = pd.Timestamp(value)
+        return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_news(raw: dict):
+    """One headline from either of Yahoo's news formats; None if it's unusable."""
+    if not isinstance(raw, dict):
+        return None
+    c = raw.get("content") if isinstance(raw.get("content"), dict) else raw
+    title = (c.get("title") or "").strip()
+    link = (
+        (c.get("canonicalUrl") or {}).get("url")
+        or (c.get("clickThroughUrl") or {}).get("url")
+        or c.get("link") or raw.get("link") or ""
+    )
+    if not title or not link.startswith(("http://", "https://")):
+        return None
+    summary = re.sub(r"<[^>]+>", " ", c.get("summary") or c.get("description") or "")
+    summary = " ".join(summary.split())
+    return {
+        "title": title,
+        "link": link,
+        "publisher": (c.get("provider") or {}).get("displayName") or c.get("publisher") or "",
+        "summary": summary,
+        "time": _news_time(c.get("pubDate") or c.get("displayTime") or c.get("providerPublishTime")),
+    }
+
+
+@st.cache_data(ttl=NEWS_REFRESH_SECONDS)
+def fetch_topic_news(topic: str) -> list:
+    """Recent headlines for one topic, newest first (empty list if Yahoo returns nothing)."""
+    src = NEWS_TOPICS[topic]
+    raw = []
+    for symbol in src["tickers"]:
+        try:
+            raw += yf.Ticker(symbol).get_news(count=20) or []
+        except Exception as e:
+            print(f"News for {symbol} failed: {e!r}")
+    for query in src["queries"]:
+        try:
+            raw += yf.Search(query, max_results=0, news_count=15).news or []
+        except Exception as e:
+            print(f"News search '{query}' failed: {e!r}")
+
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=NEWS_MAX_AGE_DAYS)
+    items, seen = [], set()
+    for r in raw:
+        item = _parse_news(r)
+        if item is None:
+            continue
+        key = item["title"].lower()
+        if key in seen or item["link"] in seen:
+            continue
+        if item["time"] is not None and item["time"] < cutoff:
+            continue
+        seen.update({key, item["link"]})
+        items.append(item)
+    items.sort(key=lambda i: i["time"] or pd.Timestamp(0, tz="UTC"), reverse=True)
+    return items
+
+
+def _ago(ts) -> str:
+    if ts is None:
+        return ""
+    mins = int((pd.Timestamp.now(tz="UTC") - ts).total_seconds() // 60)
+    if mins < 1:
+        return "just now"
+    if mins < 60:
+        return f"{mins} min ago"
+    if mins < 24 * 60:
+        return f"{mins // 60} h ago"
+    return f"{mins // (24 * 60)} d ago"
+
+
+def news_list(items: list):
+    p = current_palette()
+    now = pd.Timestamp.now(tz="UTC")
+    rows = ""
+    for it in items:
+        chips = "".join(
+            f"<span style='background:{NEWS_TOPIC_COLORS[t]};color:#fff;font-size:0.65rem;"
+            f"font-weight:600;padding:1px 7px;border-radius:8px;margin-right:4px'>"
+            f"{html.escape(t)}</span>"
+            for t in it["topics"]
+        )
+        is_new = it["time"] is not None and now - it["time"] <= pd.Timedelta(minutes=BREAKING_MINUTES)
+        new = (
+            "<span style='background:#e0313f;color:#fff;font-size:0.65rem;font-weight:700;"
+            "padding:1px 6px;border-radius:4px;margin-left:6px;vertical-align:middle'>NEW</span>"
+            if is_new else ""
+        )
+        when = _ago(it["time"])
+        stamp = f"{it['time']:%Y-%m-%d %H:%M} UTC" if it["time"] is not None else ""
+        meta = " · ".join(x for x in (html.escape(it["publisher"]), when) if x)
+        summary = it["summary"]
+        if len(summary) > 240:
+            summary = summary[:240].rsplit(" ", 1)[0] + "…"
+        rows += (
+            f"<div style='padding:10px 0;border-bottom:1px solid {p['grid']}'>"
+            f"<a href='{html.escape(it['link'], quote=True)}' target='_blank' rel='noopener' "
+            f"style='color:{p['text']};font-weight:600;font-size:1rem;text-decoration:none'>"
+            f"{html.escape(it['title'])}</a>{new}"
+            f"<div style='font-size:0.78rem;color:{p['muted']};margin-top:3px' title='{stamp}'>"
+            f"{chips}{meta}</div>"
+            + (f"<div style='font-size:0.85rem;color:{p['muted']};margin-top:3px'>"
+               f"{html.escape(summary)}</div>" if summary else "")
+            + "</div>"
+        )
+    st.markdown(rows, unsafe_allow_html=True)
+
+
+@st.fragment(run_every=NEWS_REFRESH_SECONDS)
+def news_feed():
+    topics = list(NEWS_TOPICS)
+    choice = st.radio(
+        "Topic", ["All"] + topics, horizontal=True, key="news_topic",
+        label_visibility="collapsed",
+    )
+    wanted = topics if choice == "All" else [choice]
+
+    # Merge topics; a story that shows up under several topics gets all their tags
+    merged = {}
+    for topic in wanted:
+        for it in fetch_topic_news(topic):
+            key = it["title"].lower()
+            if key in merged:
+                if topic not in merged[key]["topics"]:
+                    merged[key]["topics"].append(topic)
+            else:
+                merged[key] = {**it, "topics": [topic]}
+    items = sorted(
+        merged.values(), key=lambda i: i["time"] or pd.Timestamp(0, tz="UTC"), reverse=True
+    )[:NEWS_SHOW]
+
+    if not items:
+        st.info("No headlines available right now. Yahoo Finance may be busy; this retries automatically.")
+    else:
+        news_list(items)
+    st.caption(
+        f"Last updated {dt.datetime.now():%Y-%m-%d %H:%M:%S} · refreshes every "
+        f"{NEWS_REFRESH_SECONDS // 60} min · headlines via Yahoo Finance from the past "
+        f"{NEWS_MAX_AGE_DAYS} days · “NEW” = published in the last {BREAKING_MINUTES} min"
+    )
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def news_quotes():
+    """AT&T and Cboe prices beside the news."""
+    cols = st.columns(4)
+    for col, (name, symbol) in zip(cols, NEWS_STOCKS.items()):
+        q = fetch_holding(symbol, "Stock")
+        with col:
+            if q is None:
+                st.metric(f"{name} ({symbol})", "N/A")
+            else:
+                st.metric(
+                    f"{name} ({symbol})", f"{q['price']:,.2f}",
+                    f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
+                )
+
+
+def news_page():
+    st.subheader("Latest Market News")
+    st.caption("US, Canadian and Korean equity markets, plus AT&T and Cboe Global Markets.")
+    news_quotes()
+    news_feed()
+
+
 # ---------- Layout ----------
-PAGES = ["Market Indices", "My Watchlist"]
+PAGES = ["Market Indices", "My Watchlist", "Market News"]
+PAGE_SLUGS = {"Market Indices": "indices", "My Watchlist": "watchlist", "Market News": "news"}
+PAGE_TITLES = {
+    "Market Indices": "📈 Major Market Indices",
+    "My Watchlist": "📈 My Watchlist",
+    "Market News": "📰 Market News",
+}
+
+
+def _remember_ma():
+    st.session_state["_ma_keep"] = st.session_state["ma_sel"]
 
 # Theme and page are remembered in the page URL (?theme=dark&page=watchlist), so a refresh keeps them.
 if "theme_mode" not in st.session_state:
@@ -956,26 +1266,32 @@ if "theme_mode" not in st.session_state:
     st.session_state["theme_mode"] = "Light" if url_theme == "light" else "Dark"
 if "page" not in st.session_state:
     url_page = str(st.query_params.get("page", "")).lower()
-    st.session_state["page"] = "My Watchlist" if url_page == "watchlist" else "Market Indices"
+    slug_to_page = {v: k for k, v in PAGE_SLUGS.items()}
+    st.session_state["page"] = slug_to_page.get(url_page, "Market Indices")
 if "watchlist" not in st.session_state:
     st.session_state.watchlist = load_watchlist()
 
 # st.session_state["page"] already holds the page picked below, so the title can match it
-st.title("📈 My Watchlist" if st.session_state["page"] == "My Watchlist" else "📈 Major Market Indices")
+st.title(PAGE_TITLES[st.session_state["page"]])
 page = st.radio("Page", PAGES, horizontal=True, key="page", label_visibility="collapsed")
-st.query_params["page"] = "watchlist" if page == "My Watchlist" else "indices"
+st.query_params["page"] = PAGE_SLUGS[page]
 
+ma_windows = st.session_state.get("_ma_keep", [50, 200])
 with st.sidebar:
     st.header("Settings")
     st.radio("Theme", ["Light", "Dark"], horizontal=True, key="theme_mode")
     st.query_params["theme"] = st.session_state["theme_mode"].lower()
     if page == "Market Indices":
         selected = indices_picker()
-    else:
+    elif page == "My Watchlist":
         watchlist_picker()
-    ma_windows = st.multiselect(
-        "Moving averages (days)", [20, 50, 100, 200], default=[50, 200]
-    )
+    if page != "Market News":
+        # Hidden on the news page, so restore the last choice when it comes back
+        if "ma_sel" not in st.session_state:
+            st.session_state["ma_sel"] = ma_windows
+        ma_windows = st.multiselect(
+            "Moving averages (days)", [20, 50, 100, 200], key="ma_sel", on_change=_remember_ma
+        )
 
 apply_theme()
 st.divider()
@@ -990,5 +1306,7 @@ if page == "Market Indices":
         market_movers()
         st.divider()
         history_section(selected, sorted(ma_windows))
-else:
+elif page == "My Watchlist":
     watchlist_page(sorted(ma_windows))
+else:
+    news_page()
