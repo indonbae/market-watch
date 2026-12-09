@@ -1,0 +1,27 @@
+[
+  {
+    "symbol": "T",
+    "label": "AT&T",
+    "type": "Stock"
+  },
+  {
+    "symbol": "CBOE",
+    "label": "CBOE",
+    "type": "Stock"
+  },
+  {
+    "symbol": "FBALX",
+    "label": "FIDELITY BALANCED",
+    "type": "Mutual fund"
+  },
+  {
+    "symbol": "JANBX",
+    "label": "JANBX",
+    "type": "Mutual fund"
+  },
+  {
+    "symbol": "0P000070R0.TO",
+    "label": "TDB3042 -U.S. MONTHLY INCOME FUND (US$) - D",
+    "type": "Mutual fund"
+  }
+]
