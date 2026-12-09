@@ -570,20 +570,22 @@ ETF_UNIVERSE = {
 }
 
 
-@st.cache_data(ttl=REFRESH_SECONDS)
-def _etf_universe_movers(view: str):
-    """Rank ETF_UNIVERSE by today's volume or % change; None on failure."""
+def _daily_change_rows(universe: dict):
+    """Price, change vs. the previous close and volume per symbol (from daily bars).
+
+    `universe` maps symbol -> display name. Returns None on failure.
+    """
     try:
         data = yf.download(
-            list(ETF_UNIVERSE), period="5d", interval="1d",
+            list(universe), period="5d", interval="1d",
             auto_adjust=False, progress=False, threads=True,
         )
         close, volume = data["Close"], data["Volume"]
     except Exception as e:
-        print(f"ETF movers fallback failed: {e!r}")
+        print(f"Daily prices for {list(universe)[:3]}... failed: {e!r}")
         return None
     rows = []
-    for sym, name in ETF_UNIVERSE.items():
+    for sym, name in universe.items():
         if sym not in close.columns:
             continue
         c, v = close[sym].dropna(), volume[sym].dropna()
@@ -595,6 +597,13 @@ def _etf_universe_movers(view: str):
             "change": price - prev, "pct": (price - prev) / prev * 100,
             "volume": int(v.iloc[-1]),
         })
+    return rows or None
+
+
+@st.cache_data(ttl=REFRESH_SECONDS)
+def _etf_universe_movers(view: str):
+    """Rank ETF_UNIVERSE by today's volume or % change; None on failure."""
+    rows = _daily_change_rows(ETF_UNIVERSE)
     if not rows:
         return None
     if view == "Most active":
@@ -650,8 +659,13 @@ def _fmt_volume(v: int) -> str:
     return f"{v:,}"
 
 
-def movers_table(title: str, rows):
-    """Small HTML table so it follows the Light/Dark palette."""
+def movers_table(title: str, rows, up: str = UP_COLOR, down: str = DOWN_COLOR,
+                 decimals: int = 2):
+    """Small HTML table so it follows the Light/Dark palette.
+
+    `up`/`down` set the gain/loss colours (Korean stocks use red-up / blue-down);
+    `decimals` sets the price precision (won prices need none).
+    """
     p = current_palette()
     st.markdown(f"**{title}**")
     if rows is None:
@@ -660,7 +674,6 @@ def movers_table(title: str, rows):
     if not rows:
         st.caption("Nothing matches this screen yet today.")
         return
-    up, down = "#16a34a", "#e5484d"
     cell = f"padding:6px 8px;border-bottom:1px solid {p['grid']};"
     head = (
         f"<tr style='color:{p['muted']};font-size:0.8rem;text-align:right'>"
@@ -678,8 +691,8 @@ def movers_table(title: str, rows):
             f"<b>{html.escape(r['symbol'])}</b><br>"
             f"<span title='{name}' style='color:{p['muted']};font-size:0.75rem;display:block;"
             f"overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>{name}</span></td>"
-            f"<td style='{cell}'>{r['price']:,.2f}</td>"
-            f"<td style='{cell}color:{colour}'>{r['change']:+,.2f}</td>"
+            f"<td style='{cell}'>{r['price']:,.{decimals}f}</td>"
+            f"<td style='{cell}color:{colour}'>{r['change']:+,.{decimals}f}</td>"
             f"<td style='{cell}color:{colour}'>{r['pct']:+.2f}%</td>"
             f"<td style='{cell}'>{_fmt_volume(r['volume'])}</td></tr>"
         )
@@ -1520,13 +1533,380 @@ def fx_picker():
     return codes, direction == FX_DIRECTIONS[0]
 
 
+# ---------- Market overview (US, Canada and Korea at a glance) ----------
+# Each region's indices (the first is the headline index), its exchange hours in
+# local time and its currency. Index names must match INDICES.
+REGIONS = {
+    "US": {
+        "flag": "🇺🇸", "title": "United States", "exchange": "NYSE · Nasdaq",
+        "indices": ["S&P 500", "Dow Jones", "NASDAQ Composite", "Russell 2000"],
+        "tz": "America/New_York", "open": (9, 30), "close": (16, 0), "currency": "USD",
+    },
+    "Canada": {
+        "flag": "🇨🇦", "title": "Canada", "exchange": "TSX · TSXV",
+        "indices": ["S&P/TSX Composite", "S&P/TSX Venture"],
+        "tz": "America/Toronto", "open": (9, 30), "close": (16, 0), "currency": "CAD",
+    },
+    "Korea": {
+        "flag": "🇰🇷", "title": "South Korea", "exchange": "KRX",
+        "indices": ["KOSPI", "KOSDAQ"],
+        "tz": "Asia/Seoul", "open": (9, 0), "close": (15, 30), "currency": "KRW",
+    },
+}
+# Large, widely followed companies in each market (symbol -> name)
+BELLWETHERS = {
+    "US": {
+        "AAPL": "Apple", "MSFT": "Microsoft", "NVDA": "NVIDIA", "AMZN": "Amazon",
+        "GOOGL": "Alphabet", "META": "Meta Platforms", "AVGO": "Broadcom",
+        "TSLA": "Tesla", "BRK-B": "Berkshire Hathaway", "JPM": "JPMorgan Chase",
+    },
+    "Canada": {
+        "RY.TO": "Royal Bank of Canada", "TD.TO": "Toronto-Dominion Bank",
+        "SHOP.TO": "Shopify", "ENB.TO": "Enbridge", "BN.TO": "Brookfield Corp.",
+        "CNQ.TO": "Canadian Natural Resources", "CP.TO": "CPKC",
+        "CNR.TO": "CN Rail", "BMO.TO": "Bank of Montreal", "TRI.TO": "Thomson Reuters",
+    },
+    "Korea": {
+        "005930.KS": "Samsung Electronics", "000660.KS": "SK hynix",
+        "373220.KS": "LG Energy Solution", "207940.KS": "Samsung Biologics",
+        "005380.KS": "Hyundai Motor", "000270.KS": "Kia", "068270.KS": "Celltrion",
+        "035420.KS": "NAVER", "105560.KS": "KB Financial", "005490.KS": "POSCO Holdings",
+    },
+}
+OVERVIEW_PERIODS = ["1W", "1M", "3M", "YTD", "1Y", "3Y", "5Y"]
+OVERVIEW_CURRENCIES = ["Local currency", "Canadian dollars"]
+
+
+def region_colors(region: str) -> tuple:
+    """(up, down) colours: red-up / blue-down for Korea, green / red elsewhere."""
+    return (KOREAN_UP, KOREAN_DOWN) if region == "Korea" else (UP_COLOR, DOWN_COLOR)
+
+
+def _clock(ts: pd.Timestamp) -> str:
+    """'9:30 AM EST' (portable: no %-I, which Windows lacks)."""
+    return f"{ts.hour % 12 or 12}:{ts:%M %p %Z}"
+
+
+def market_status(region: str) -> tuple:
+    """(is_open, text) from regular trading hours. Holidays aren't accounted for."""
+    r = REGIONS[region]
+    now = pd.Timestamp.now(tz=r["tz"])
+
+    def at(day, hm):
+        return pd.Timestamp(dt.datetime.combine(day, dt.time(*hm))).tz_localize(r["tz"])
+
+    opens, closes = at(now.date(), r["open"]), at(now.date(), r["close"])
+    if now.weekday() < 5 and opens <= now < closes:
+        return True, f"Open · closes {_clock(closes)}"
+    day = now.date()
+    if now.weekday() >= 5 or now >= opens:
+        day += dt.timedelta(days=1)
+    while day.weekday() >= 5:
+        day += dt.timedelta(days=1)
+    nxt = at(day, r["open"])
+    when = _clock(nxt) if day == now.date() else f"{nxt:%a} {_clock(nxt)}"
+    return False, f"Closed · opens {when}"
+
+
+def period_return(s: pd.Series, label: str):
+    """% change over `label`, measured from the last close before the period began."""
+    s = s.dropna()
+    if len(s) < 2:
+        return None
+    end = s.index[-1]
+    if label == "YTD":
+        base_date = pd.Timestamp(end.year, 1, 1) - pd.Timedelta(days=1)
+    elif label == "1W":
+        base_date = end - pd.Timedelta(days=7)
+    else:
+        months = {"1M": 1, "3M": 3, "1Y": 12, "3Y": 36, "5Y": 60}[label]
+        base_date = end - pd.DateOffset(months=months)
+    base = s.loc[:base_date]
+    if base.empty:
+        return None
+    return (s.iloc[-1] / base.iloc[-1] - 1) * 100
+
+
+def overview_levels(in_cad: bool):
+    """Daily closes of every region's indices, optionally converted to CAD.
+
+    Returns None if the history (or the exchange rates needed for CAD) is unavailable.
+    """
+    full = fetch_history_full(tuple(INDICES.items()))  # same cache as the indices page
+    if full.empty:
+        return None
+    names = [n for r in REGIONS.values() for n in r["indices"] if n in full.columns]
+    levels = full[names]
+    if not in_cad:
+        return levels
+    fx = fetch_history_full((("USD", fx_symbol("USD")), ("KRW", fx_symbol("KRW"))))
+    out = levels.copy()
+    for r in REGIONS.values():
+        ccy = r["currency"]
+        if ccy == "CAD":
+            continue
+        if fx.empty or ccy not in fx.columns:
+            return None
+        # Yahoo's rate is foreign units per 1 CAD; carry it over days FX didn't trade
+        rate = fx[ccy].reindex(fx.index.union(out.index)).ffill().reindex(out.index)
+        for n in r["indices"]:
+            if n in out.columns:
+                out[n] = out[n] / rate
+    return out
+
+
+def _rgba(hex_colour: str, alpha: float) -> str:
+    h = hex_colour.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha:.2f})"
+
+
+def returns_heatmap(levels: pd.DataFrame):
+    """Every index × period, each cell tinted by the size of the move."""
+    p = current_palette()
+    rows = [(region, n) for region, r in REGIONS.items() for n in r["indices"]
+            if n in levels.columns]
+    table = {n: {lab: period_return(levels[n], lab) for lab in OVERVIEW_PERIODS}
+             for _, n in rows}
+    # Shade relative to the biggest move in each column
+    scale = {}
+    for lab in OVERVIEW_PERIODS:
+        vals = [abs(table[n][lab]) for _, n in rows if table[n][lab] is not None]
+        scale[lab] = max(vals) if vals and max(vals) > 0 else 1
+
+    cell = f"padding:6px 10px;border-bottom:1px solid {p['grid']};text-align:right;"
+    head = (
+        f"<tr style='color:{p['muted']};font-size:0.8rem'>"
+        f"<th style='{cell}text-align:left'>Index</th>"
+        + "".join(f"<th style='{cell}'>{lab}</th>" for lab in OVERVIEW_PERIODS)
+        + "</tr>"
+    )
+    body, last_region = "", None
+    for region, n in rows:
+        up, down = region_colors(region)
+        top = f"border-top:2px solid {p['border']};" if last_region not in (None, region) else ""
+        last_region = region
+        body += (
+            f"<tr><td style='{cell}{top}text-align:left;white-space:nowrap'>"
+            f"{REGIONS[region]['flag']} {html.escape(n)}</td>"
+        )
+        for lab in OVERVIEW_PERIODS:
+            v = table[n][lab]
+            if v is None:
+                body += f"<td style='{cell}{top}color:{p['muted']}'>–</td>"
+                continue
+            colour = up if v > 0 else down if v < 0 else p["muted"]
+            alpha = 0.10 + 0.45 * min(abs(v) / scale[lab], 1)
+            body += (
+                f"<td style='{cell}{top}background:{_rgba(colour, alpha)};"
+                f"font-variant-numeric:tabular-nums'>{v:+.2f}%</td>"
+            )
+        body += "</tr>"
+    st.markdown(
+        f"<div style='overflow-x:auto'><table style='width:100%;border-collapse:collapse;"
+        f"color:{p['text']};font-size:0.9rem;border:none'>{head}{body}</table></div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _compact_quote_row(name: str, q, up: str, down: str, inverse: bool = False) -> str:
+    """One line of a region card: name, level and day change."""
+    p = current_palette()
+    cell = "padding:3px 0;"
+    if q is None:
+        return (f"<tr><td style='{cell}'>{html.escape(name)}</td>"
+                f"<td colspan=2 style='{cell}text-align:right;color:{p['muted']}'>N/A</td></tr>")
+    ch = q["change"]
+    if ch > 0:
+        arrow, colour = "▲", (down if inverse else up)
+    elif ch < 0:
+        arrow, colour = "▼", (up if inverse else down)
+    else:
+        arrow, colour = "", p["muted"]
+    return (
+        f"<tr><td style='{cell}color:{p['muted']}'>{html.escape(name)}</td>"
+        f"<td style='{cell}text-align:right;font-variant-numeric:tabular-nums'>{q['price']:,.2f}</td>"
+        f"<td style='{cell}text-align:right;color:{colour};white-space:nowrap;padding-left:10px'>"
+        f"{arrow} {q['pct']:+.2f}%</td></tr>"
+    )
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def overview_scorecards():
+    """One card per market: status, headline index with today's chart, other indices."""
+    names = tuple(n for r in REGIONS.values() for n in r["indices"]) + ("VIX (Volatility)",)
+    quotes, fetched_at = fetch_quotes(names)
+    p = current_palette()
+    cols = st.columns(len(REGIONS))
+    for col, (region, r) in zip(cols, REGIONS.items()):
+        up, down = region_colors(region)
+        is_open, status = market_status(region)
+        badge = UP_COLOR if is_open else p["muted"]
+        with col, st.container(border=True):
+            st.markdown(
+                f"<div style='font-size:1.25rem;font-weight:600;color:{p['text']}'>"
+                f"{r['flag']} {r['title']}</div>"
+                f"<div style='font-size:0.78rem;color:{p['muted']};margin-bottom:6px'>"
+                f"<span style='color:{badge}'>●</span> {status} · {r['exchange']}</div>",
+                unsafe_allow_html=True,
+            )
+            lead = r["indices"][0]
+            q = quotes.get(lead)
+            if q is None:
+                st.metric(lead, "N/A")
+            elif is_korean(lead):
+                korean_card(lead, q)
+            else:
+                quote_card(lead, q["price"], q["change"], q["pct"])
+            if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty:
+                line_zoom(q["series"].to_frame("Price"), 110, color_map={"Price": index_color(lead)})
+
+            extra = [(n, quotes.get(n), False) for n in r["indices"][1:]]
+            if region == "US":
+                # A rising VIX means rising fear, so its colours are flipped
+                extra.append(("VIX", quotes.get("VIX (Volatility)"), True))
+            st.markdown(
+                f"<table style='width:100%;border-collapse:collapse;border:none;"
+                f"font-size:0.85rem;color:{p['text']}'>"
+                + "".join(_compact_quote_row(n, eq, up, down, inv) for n, eq, inv in extra)
+                + "</table>",
+                unsafe_allow_html=True,
+            )
+            session = _session_date(q)
+            if session and not is_korean(lead):  # the Korean card shows its own date
+                st.caption(f"{r['currency']} · session {session:%a %b} {session.day}")
+    st.caption(
+        f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every {REFRESH_SECONDS}s · "
+        "open/closed uses regular hours and doesn't know about holidays · "
+        "data via Yahoo Finance, may be delayed ~15 min"
+    )
+
+
+def _remember_overview_chart():
+    st.session_state["_ov_chart_keep"] = st.session_state["ov_chart"]
+
+
+def overview_performance():
+    st.subheader("Performance")
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        period = st.radio(
+            "Chart period", [o for o in PERIOD_OPTIONS if o != "Custom"], index=3,
+            horizontal=True, key="ov_period", label_visibility="collapsed",
+        )
+    with c2:
+        ccy = st.radio(
+            "Currency", OVERVIEW_CURRENCIES, horizontal=True, key="ov_ccy",
+            label_visibility="collapsed",
+        )
+    in_cad = ccy == OVERVIEW_CURRENCIES[1]
+    levels = overview_levels(in_cad)
+    if levels is None:
+        st.warning(
+            "Exchange-rate history is unavailable, so returns can't be shown in CAD right now."
+            if in_cad else "Historical data is unavailable right now."
+        )
+        return
+
+    # Comparison chart: headline indices by default
+    all_names = list(levels.columns)
+    if "ov_chart" not in st.session_state:
+        st.session_state["ov_chart"] = st.session_state.get(
+            "_ov_chart_keep", [r["indices"][0] for r in REGIONS.values()]
+        )
+    picks = st.multiselect(
+        "Indices in the chart", all_names, key="ov_chart",
+        on_change=_remember_overview_chart,
+    )
+    picks = [n for n in all_names if n in picks]
+    if picks:
+        end = levels.index.max()
+        start = period_start(period, end)
+        view = levels.loc[start:end, picks].dropna(axis=1, how="all").ffill()
+        if not view.empty:
+            rebased = (view / view.bfill().iloc[0] - 1) * 100
+            st.markdown(
+                f"**% change since start of period**"
+                + (" · in Canadian dollars" if in_cad else " · in local currency")
+            )
+            line_zoom(rebased, 360, color_map={n: index_color(n) for n in rebased.columns})
+    else:
+        st.info("Pick at least one index to chart.")
+
+    st.markdown("**Returns by period**" + (" · in Canadian dollars" if in_cad else ""))
+    returns_heatmap(levels)
+    st.caption(
+        "Returns are price-only (no dividends) and measured from the last close before "
+        "each period began. YTD starts from the previous year's final close."
+        + (" CAD figures convert US and Korean index levels at each day's exchange rate, "
+           "so they include currency moves." if in_cad else "")
+    )
+
+
+@st.cache_data(ttl=REFRESH_SECONDS)
+def fetch_bellwethers(region: str):
+    rows = _daily_change_rows(BELLWETHERS[region])
+    if rows:
+        rows.sort(key=lambda r: r["pct"], reverse=True)
+    return rows
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def overview_bellwethers():
+    st.subheader("Bellwether Stocks")
+    cols = st.columns(len(REGIONS))
+    for col, (region, r) in zip(cols, REGIONS.items()):
+        up, down = region_colors(region)
+        with col:
+            movers_table(
+                f"{r['flag']} {r['title']} · {r['currency']}", fetch_bellwethers(region),
+                up=up, down=down, decimals=0 if r["currency"] == "KRW" else 2,
+            )
+    st.caption(
+        "Ten large, widely followed companies in each market, sorted by today's % change "
+        f"vs. the previous close · refreshes every {REFRESH_SECONDS}s · data via Yahoo Finance"
+    )
+
+
+def overview_news():
+    st.subheader("Headlines")
+    cols = st.columns(len(REGIONS))
+    for col, (region, r) in zip(cols, REGIONS.items()):
+        with col:
+            st.markdown(f"**{r['flag']} {r['title']}**")
+            items = [{**it, "topics": [region]} for it in fetch_topic_news(region)[:4]]
+            if items:
+                news_list(items)
+            else:
+                st.caption("No headlines right now.")
+    st.caption("More on the Market News page.")
+
+
+def overview_page():
+    now = pd.Timestamp.now(tz=FX_LOCAL_TZ)
+    st.subheader(f"{now:%A}, {now:%B} {now.day}, {now.year}")
+    st.caption(
+        "US, Canadian and South Korean equity markets at a glance. Korean figures use "
+        "the Korean colour scheme" + (": red = up, blue = down." if KOREAN_UP_IS_RED else ".")
+    )
+    overview_scorecards()
+    st.divider()
+    overview_performance()
+    st.divider()
+    overview_bellwethers()
+    st.divider()
+    overview_news()
+
+
 # ---------- Layout ----------
-PAGES = ["Market Indices", "Currency Exchange", "My Watchlist", "Market News"]
+PAGES = ["Market Overview", "Market Indices", "Currency Exchange", "My Watchlist", "Market News"]
 PAGE_SLUGS = {
+    "Market Overview": "overview",
     "Market Indices": "indices", "Currency Exchange": "fx",
     "My Watchlist": "watchlist", "Market News": "news",
 }
 PAGE_TITLES = {
+    "Market Overview": "🌎 Market Overview",
     "Market Indices": "📈 Major Market Indices",
     "Currency Exchange": "💱 Currency Exchange Rates",
     "My Watchlist": "📈 My Watchlist",
@@ -1544,7 +1924,7 @@ if "theme_mode" not in st.session_state:
 if "page" not in st.session_state:
     url_page = str(st.query_params.get("page", "")).lower()
     slug_to_page = {v: k for k, v in PAGE_SLUGS.items()}
-    st.session_state["page"] = slug_to_page.get(url_page, "Market Indices")
+    st.session_state["page"] = slug_to_page.get(url_page, "Market Overview")
 if "watchlist" not in st.session_state:
     st.session_state.watchlist = load_watchlist()
 
@@ -1564,8 +1944,8 @@ with st.sidebar:
         fx_codes, fx_cad_based = fx_picker()
     elif page == "My Watchlist":
         watchlist_picker()
-    if page != "Market News":
-        # Hidden on the news page, so restore the last choice when it comes back
+    if page not in ("Market News", "Market Overview"):
+        # Hidden on the news and overview pages, so restore the last choice when it comes back
         if "ma_sel" not in st.session_state:
             st.session_state["ma_sel"] = ma_windows
         ma_windows = st.multiselect(
@@ -1575,7 +1955,9 @@ with st.sidebar:
 apply_theme()
 st.divider()
 
-if page == "Market Indices":
+if page == "Market Overview":
+    overview_page()
+elif page == "Market Indices":
     selected = [n for n in INDICES if n in selected]  # keep the fixed order above
     if not selected:
         st.info("Select at least one index in the sidebar.")
