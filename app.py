@@ -47,6 +47,7 @@ KOREAN_INDICES = set(KOREAN_COLORS)
 # Set KOREAN_UP_IS_RED = False to use green/red like the other cards.
 KOREAN_UP_IS_RED = True
 KOREAN_UP, KOREAN_DOWN = ("#e0313f", "#2f6fdb") if KOREAN_UP_IS_RED else ("#16a34a", "#e5484d")
+# Moving-average lines (drawn dashed so they never pass for a price line)
 KOREAN_MA_COLORS = ["#f2c94c", "#9aa5b1", "#7fd1b9", "#c9a7f0"]
 # A fixed colour for each of the other indices. S&P/TSX Composite gets Canadian red
 # so it can't be mistaken for NASDAQ 100's green.
@@ -151,6 +152,10 @@ def line_zoom(df: pd.DataFrame, height: int, color_map: dict = None):
                 scale=color_scale,
                 legend=alt.Legend(orient="bottom") if multi else None,
             ),
+            # Moving averages are dashed so they never look like a price line
+            strokeDash=alt.condition(
+                "indexof(datum.Series, 'MA') >= 0", alt.value([5, 3]), alt.value([1, 0])
+            ),
             tooltip=["Date:T", "Series:N", alt.Tooltip("Value:Q", format=",.2f")],
         )
         .properties(height=height)
@@ -194,16 +199,48 @@ def _session_date(q):
     return None
 
 
+UP_COLOR, DOWN_COLOR = "#16a34a", "#e5484d"  # green / red, as in the movers tables
+
+
+def change_html(change: float, pct: float, decimals: int = 2, inverse: bool = False,
+                up: str = UP_COLOR, down: str = DOWN_COLOR) -> str:
+    """Change vs. the previous day, e.g. '▼ -39.86 (-0.75%)', coloured.
+
+    The arrow always follows the number; `inverse` swaps the colours for cases where
+    a rise is bad news (VIX) or a rise means the Canadian dollar weakened.
+    """
+    if change > 0:
+        arrow, colour = "▲", (down if inverse else up)
+    elif change < 0:
+        arrow, colour = "▼", (up if inverse else down)
+    else:
+        arrow, colour = "", current_palette()["muted"]
+    return (
+        f"<div style='font-size:0.9rem;color:{colour}'>{arrow} "
+        f"{change:+,.{decimals}f} ({pct:+.2f}%)</div>"
+    )
+
+
+def quote_card(label: str, price: float, change: float, pct: float, decimals: int = 2,
+               inverse: bool = False, tip: str = ""):
+    """Name, price and the change line, laid out like the KOSPI card (without its tint)."""
+    p = current_palette()
+    title = f" title='{html.escape(tip, quote=True)}'" if tip else ""
+    st.markdown(
+        f"<div style='padding:6px 0;margin-bottom:4px'>"
+        f"<div style='font-size:0.875rem;color:{p['text']};white-space:nowrap;overflow:hidden;"
+        f"text-overflow:ellipsis'{title}>{html.escape(label)}</div>"
+        f"<div style='font-size:2.1rem;line-height:1.25;color:{p['text']}'>"
+        f"{price:,.{decimals}f}</div>"
+        f"{change_html(change, pct, decimals, inverse)}</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def korean_card(name: str, q: dict):
     """Index card in the Korean colour scheme: tinted panel, accent bar, red-up / blue-down."""
     p = current_palette()
     accent = KOREAN_COLORS[name]
-    if q["change"] > 0:
-        colour, arrow = KOREAN_UP, "▲"
-    elif q["change"] < 0:
-        colour, arrow = KOREAN_DOWN, "▼"
-    else:
-        colour, arrow = p["muted"], ""
     session = _session_date(q)
     session_txt = f" · Seoul session {session:%a %b} {session.day}" if session else ""
     st.markdown(
@@ -213,9 +250,8 @@ def korean_card(name: str, q: dict):
         f"<span style='background:{accent};color:#fff;font-size:0.65rem;font-weight:600;"
         f"padding:1px 6px;border-radius:8px;vertical-align:middle'>KRX</span></div>"
         f"<div style='font-size:2.1rem;line-height:1.25;color:{p['text']}'>{q['price']:,.2f}</div>"
-        f"<div style='font-size:0.9rem;color:{colour}'>{arrow} {q['change']:+,.2f} "
-        f"({q['pct']:+.2f}%)</div>"
-        f"<div style='font-size:0.75rem;color:{p['muted']}'>KRW{session_txt}</div></div>",
+        + change_html(q["change"], q["pct"], up=KOREAN_UP, down=KOREAN_DOWN)
+        + f"<div style='font-size:0.75rem;color:{p['muted']}'>KRW{session_txt}</div></div>",
         unsafe_allow_html=True,
     )
 
@@ -256,13 +292,8 @@ def live_dashboard(names: tuple):
                         line_zoom(q["series"].to_frame("Price"), 100,
                                   color_map={"Price": KOREAN_COLORS[name]})
                     continue
-                st.metric(
-                    name,
-                    f"{q['price']:,.2f}",
-                    f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
-                    # A rising VIX means rising fear, so flip the colours
-                    delta_color="inverse" if "VIX" in name else "normal",
-                )
+                # A rising VIX means rising fear, so flip the colours
+                quote_card(name, q["price"], q["change"], q["pct"], inverse="VIX" in name)
                 if isinstance(q["series"], pd.Series) and not q["series"].empty:
                     # Same colour as this index in the Historical Performance charts
                     line_zoom(q["series"].to_frame("Price"), 100,
@@ -961,12 +992,7 @@ def watchlist_cards():
                     st.metric(label, "N/A", help=tip)
                     st.caption(f"{kind} · data unavailable")
                     continue
-                st.metric(
-                    label,
-                    f"{q['price']:,.2f}",
-                    f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
-                    help=tip,
-                )
+                quote_card(label, q["price"], q["change"], q["pct"], tip=tip)
                 st.caption(kind + (" · last month" if kind == "Mutual fund" else " · today"))
                 if isinstance(q["series"], pd.Series) and not q["series"].empty:
                     line_zoom(q["series"].to_frame("Price"), 100)
@@ -1263,10 +1289,7 @@ def news_quotes():
             if q is None:
                 st.metric(f"{name} ({symbol})", "N/A")
             else:
-                st.metric(
-                    f"{name} ({symbol})", f"{q['price']:,.2f}",
-                    f"{q['change']:+,.2f} ({q['pct']:+.2f}%)",
-                )
+                quote_card(f"{name} ({symbol})", q["price"], q["change"], q["pct"])
 
 
 def news_page():
@@ -1284,7 +1307,7 @@ CURRENCIES = {
     "CHF": "Swiss franc", "INR": "Indian rupee", "SGD": "Singapore dollar",
     "SEK": "Swedish krona", "NOK": "Norwegian krone",
 }
-DEFAULT_FX = ["USD", "MXN", "EUR", "KRW"]
+DEFAULT_FX = ["USD", "MXN", "EUR", "KRW", "CNY"]
 FX_DIRECTIONS = ["1 CAD = ? foreign", "Foreign = ? CAD"]
 # Small-value currencies are quoted per 100 or 1,000 units when shown in CAD
 FX_UNITS = {"JPY": 100, "KRW": 1000, "INR": 100}
@@ -1390,13 +1413,8 @@ def fx_dashboard(codes: tuple, cad_based: bool):
                 prev = fx_convert(q["prev"], code, cad_based)
                 change, pct = price - prev, (price - prev) / prev * 100
                 d = fx_decimals(price)
-                st.metric(
-                    label,
-                    f"{price:,.{d}f}",
-                    f"{change:+,.{d}f} ({pct:+.2f}%)",
-                    # Shown in CAD, a rise means the CAD weakened, so flip the colours
-                    delta_color="normal" if cad_based else "inverse",
-                )
+                # Shown in CAD, a rise means the CAD weakened, so flip the colours
+                quote_card(label, price, change, pct, decimals=d, inverse=not cad_based)
                 has_series = isinstance(q["series"], pd.Series) and not q["series"].empty
                 since_midnight = has_series and q["series"].index.min() >= (
                     pd.Timestamp.now(tz=FX_LOCAL_TZ).normalize()
