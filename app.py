@@ -1307,7 +1307,7 @@ CURRENCIES = {
     "CHF": "Swiss franc", "INR": "Indian rupee", "SGD": "Singapore dollar",
     "SEK": "Swedish krona", "NOK": "Norwegian krone",
 }
-DEFAULT_FX = ["USD", "MXN", "EUR", "KRW", "CNY"]
+DEFAULT_FX = ["USD", "MXN", "EUR", "KRW"]  # others (e.g. CNY, JPY) are optional picks
 FX_DIRECTIONS = ["1 CAD = ? foreign", "Foreign = ? CAD"]
 # Small-value currencies are quoted per 100 or 1,000 units when shown in CAD
 FX_UNITS = {"JPY": 100, "KRW": 1000, "INR": 100}
