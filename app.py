@@ -290,13 +290,15 @@ def period_start(label: str, end: pd.Timestamp) -> pd.Timestamp:
 
 
 def history_section(
-    selected: list, ma_windows: list, symbols: dict = None, key: str = "idx", chooser=None
+    selected: list, ma_windows: list, symbols: dict = None, key: str = "idx", chooser=None,
+    transform=None, levels_title: str = "Index levels",
 ):
     """Historical performance for `selected` names.
 
     `symbols` maps display name -> Yahoo symbol (defaults to INDICES); `key`
     keeps the widgets separate when the section appears on more than one page.
     `chooser`, if given, draws a picker under the heading and returns the names to show.
+    `transform`, if given, reshapes the fetched history (e.g. flips exchange rates).
     """
     is_index_page = symbols is None
     symbols = symbols if symbols is not None else INDICES
@@ -310,6 +312,8 @@ def history_section(
     if full.empty:
         st.warning("Historical data is unavailable right now.")
         return
+    if transform is not None:
+        full = transform(full)
 
     last_date = full.index.max()
     label = st.radio(
@@ -335,7 +339,7 @@ def history_section(
     cols_available = [n for n in selected if n in full.columns]
     view = full.loc[start:end, cols_available].dropna(axis=1, how="all")
     if view.empty:
-        st.warning("No data for the selected indices in this date range.")
+        st.warning("No data for this selection in this date range.")
         return
     view = view.ffill()  # US and Canadian holidays differ; carry the last close
 
@@ -357,7 +361,7 @@ def history_section(
     )
 
     # Individual charts with optional moving averages
-    st.markdown("**Index levels**" + (" with moving averages" if ma_windows else ""))
+    st.markdown(f"**{levels_title}**" + (" with moving averages" if ma_windows else ""))
     left, right = st.columns(2)
     for i, name in enumerate(view.columns):
         full_series = full[name].dropna()
@@ -1247,11 +1251,167 @@ def news_page():
     news_feed()
 
 
+# ---------- Currency exchange (rates against the Canadian dollar) ----------
+CURRENCIES = {
+    "USD": "US dollar", "EUR": "Euro", "GBP": "British pound", "JPY": "Japanese yen",
+    "KRW": "South Korean won", "MXN": "Mexican peso", "CNY": "Chinese yuan",
+    "HKD": "Hong Kong dollar", "AUD": "Australian dollar", "NZD": "New Zealand dollar",
+    "CHF": "Swiss franc", "INR": "Indian rupee", "SGD": "Singapore dollar",
+    "SEK": "Swedish krona", "NOK": "Norwegian krone",
+}
+DEFAULT_FX = ["USD", "MXN", "EUR", "KRW"]
+FX_DIRECTIONS = ["1 CAD = ? foreign", "Foreign = ? CAD"]
+# Small-value currencies are quoted per 100 or 1,000 units when shown in CAD
+FX_UNITS = {"JPY": 100, "KRW": 1000, "INR": 100}
+FX_COLORS = {"KRW": KOREAN_COLORS["KOSPI"]}  # won keeps the Korean accent colour
+
+
+def fx_symbol(code: str) -> str:
+    """Yahoo symbol for 1 CAD in `code`, e.g. CADUSD=X."""
+    return f"CAD{code}=X"
+
+
+def fx_pair(code: str, cad_based: bool) -> str:
+    return f"CAD/{code}" if cad_based else f"{code}/CAD"
+
+
+def fx_unit_text(code: str, cad_based: bool) -> str:
+    if cad_based:
+        return f"{code} per 1 CAD"
+    return f"CAD per {FX_UNITS.get(code, 1):,} {code}"
+
+
+def fx_convert(values, code: str, cad_based: bool):
+    """Yahoo's rate (1 CAD = x foreign) turned the way the page shows it."""
+    return values if cad_based else FX_UNITS.get(code, 1) / values
+
+
+def fx_decimals(value: float) -> int:
+    return 4 if abs(value) < 10 else 2
+
+
+@st.cache_data(ttl=REFRESH_SECONDS)
+def fetch_fx_quotes(codes: tuple):
+    """Latest CAD rate, previous close and today's 5-minute series per currency."""
+    results = {}
+    for code in codes:
+        try:
+            ticker = yf.Ticker(fx_symbol(code))
+            info = ticker.fast_info
+            intraday = ticker.history(period="1d", interval="5m")["Close"].dropna()
+            results[code] = {
+                "price": float(info["last_price"]),
+                "prev": float(info["previous_close"]),
+                "series": intraday,
+            }
+        except Exception:
+            results[code] = None
+    return results, dt.datetime.now()
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def fx_dashboard(codes: tuple, cad_based: bool):
+    quotes, fetched_at = fetch_fx_quotes(codes)
+    st.subheader("Live rates")
+    note = (
+        "Daily change is against the previous close. Green = Canadian dollar stronger, "
+        "red = weaker. Currencies trade around the clock on weekdays."
+    )
+    if not cad_based and any(c in FX_UNITS for c in codes):
+        note += " " + ", ".join(
+            f"{c} per {FX_UNITS[c]:,}" for c in codes if c in FX_UNITS
+        ) + " units."
+    st.caption(note)
+
+    items = list(quotes.items())
+    for start in range(0, len(items), 4):
+        cols = st.columns(4)
+        for col, (code, q) in zip(cols, items[start:start + 4]):
+            with col:
+                label = f"{fx_pair(code, cad_based)} · {CURRENCIES[code]}"
+                if q is None:
+                    st.metric(label, "N/A")
+                    st.caption("Data unavailable")
+                    continue
+                price = fx_convert(q["price"], code, cad_based)
+                prev = fx_convert(q["prev"], code, cad_based)
+                change, pct = price - prev, (price - prev) / prev * 100
+                d = fx_decimals(price)
+                st.metric(
+                    label,
+                    f"{price:,.{d}f}",
+                    f"{change:+,.{d}f} ({pct:+.2f}%)",
+                    # Shown in CAD, a rise means the CAD weakened, so flip the colours
+                    delta_color="normal" if cad_based else "inverse",
+                )
+                st.caption(fx_unit_text(code, cad_based) + " · today")
+                if isinstance(q["series"], pd.Series) and not q["series"].empty:
+                    series = fx_convert(q["series"], code, cad_based)
+                    line_zoom(
+                        series.to_frame("Rate"), 100,
+                        color_map={"Rate": FX_COLORS[code]} if code in FX_COLORS else None,
+                    )
+    st.caption(
+        f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
+        f"{REFRESH_SECONDS}s · data via Yahoo Finance, may be delayed"
+    )
+
+
+def fx_page(codes: list, cad_based: bool, ma_windows: list):
+    if not codes:
+        st.info("Pick at least one currency in the sidebar.")
+        return
+    fx_dashboard(tuple(codes), cad_based)
+    st.divider()
+
+    def to_display(df: pd.DataFrame) -> pd.DataFrame:
+        # History is fetched per currency code; flip it if needed and name it by pair
+        out = pd.DataFrame(index=df.index)
+        for code in df.columns:
+            out[fx_pair(code, cad_based)] = fx_convert(df[code], code, cad_based)
+        return out
+
+    history_section(
+        [fx_pair(c, cad_based) for c in codes], ma_windows,
+        symbols={c: fx_symbol(c) for c in codes}, key="fx",
+        transform=to_display, levels_title="Exchange rates",
+    )
+
+
+def _remember_fx():
+    st.session_state["_fx_keep"] = st.session_state["fx_sel"]
+
+
+def _remember_fx_dir():
+    st.session_state["_fx_dir_keep"] = st.session_state["fx_dir"]
+
+
+def fx_picker():
+    """Sidebar currency pick list and rate direction; returns (codes, cad_based)."""
+    # Streamlit forgets a widget's value while its page is hidden, so restore it
+    if "fx_sel" not in st.session_state:
+        st.session_state["fx_sel"] = st.session_state.get("_fx_keep", DEFAULT_FX)
+    if "fx_dir" not in st.session_state:
+        st.session_state["fx_dir"] = st.session_state.get("_fx_dir_keep", FX_DIRECTIONS[0])
+    codes = st.multiselect(
+        "Currencies (vs. Canadian dollar)", list(CURRENCIES), key="fx_sel",
+        format_func=lambda c: f"{c} – {CURRENCIES[c]}", on_change=_remember_fx,
+    )
+    direction = st.radio(
+        "Show rates as", FX_DIRECTIONS, key="fx_dir", on_change=_remember_fx_dir
+    )
+    return codes, direction == FX_DIRECTIONS[0]
+
+
 # ---------- Layout ----------
-PAGES = ["Market Indices", "My Watchlist", "Market News"]
-PAGE_SLUGS = {"Market Indices": "indices", "My Watchlist": "watchlist", "Market News": "news"}
+PAGES = ["Market Indices", "Currency Exchange", "My Watchlist", "Market News"]
+PAGE_SLUGS = {
+    "Market Indices": "indices", "Currency Exchange": "fx",
+    "My Watchlist": "watchlist", "Market News": "news",
+}
 PAGE_TITLES = {
     "Market Indices": "📈 Major Market Indices",
+    "Currency Exchange": "💱 Currency Exchange Rates",
     "My Watchlist": "📈 My Watchlist",
     "Market News": "📰 Market News",
 }
@@ -1283,6 +1443,8 @@ with st.sidebar:
     st.query_params["theme"] = st.session_state["theme_mode"].lower()
     if page == "Market Indices":
         selected = indices_picker()
+    elif page == "Currency Exchange":
+        fx_codes, fx_cad_based = fx_picker()
     elif page == "My Watchlist":
         watchlist_picker()
     if page != "Market News":
@@ -1306,6 +1468,8 @@ if page == "Market Indices":
         market_movers()
         st.divider()
         history_section(selected, sorted(ma_windows))
+elif page == "Currency Exchange":
+    fx_page(fx_codes, fx_cad_based, sorted(ma_windows))
 elif page == "My Watchlist":
     watchlist_page(sorted(ma_windows))
 else:
