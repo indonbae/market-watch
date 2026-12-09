@@ -183,6 +183,28 @@ def yahoo_quote(symbol: str) -> dict:
     """
     ticker = yf.Ticker(symbol)
     intraday = ticker.history(period="1d", interval="5m")["Close"]
+
+    # 1st choice: Yahoo's quote service, the source of the price, change and % on
+    # Yahoo's own pages. The chart data can lag; for the Dow it kept a price from
+    # before the close (50,735.17 vs. the real 50,676.01).
+    try:
+        info = ticker.info or {}
+    except Exception:
+        info = {}
+    q_price = info.get("regularMarketPrice")
+    q_prev = info.get("regularMarketPreviousClose") or info.get("previousClose")
+    if q_price is not None and q_prev:
+        q_price, q_prev = float(q_price), float(q_prev)
+        change = info.get("regularMarketChange")
+        pct = info.get("regularMarketChangePercent")
+        return {
+            "price": q_price,
+            "change": float(change) if change is not None else q_price - q_prev,
+            "pct": float(pct) if pct is not None else (q_price - q_prev) / q_prev * 100,
+            "series": intraday,
+        }
+
+    # 2nd choice: the 1-day chart's metadata
     try:
         meta = ticker.history_metadata or {}
     except Exception:
