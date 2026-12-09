@@ -39,18 +39,17 @@ PALETTES = {
 SERIES_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#e74c3c", "#9b59b6", "#1abc9c", "#e67e22", "#f06292"]
 
 # ---------- South Korean indices: their own colour scheme ----------
-# Line/accent colours drawn from the Taegukgi (raspberry red and indigo blue),
-# kept out of the palette used for every other index so they stand apart.
-KOREAN_COLORS = {"KOSPI": "#d6336c", "KOSDAQ": "#6b74e0"}
+# Line/accent colours: magenta for KOSPI (kept clear of S&P/TSX Composite's red)
+# and indigo for KOSDAQ, both outside the palette used for every other index.
+KOREAN_COLORS = {"KOSPI": "#e040fb", "KOSDAQ": "#6b74e0"}
 KOREAN_INDICES = set(KOREAN_COLORS)
 # Korean markets show gains in red and losses in blue (the reverse of North America).
 # Set KOREAN_UP_IS_RED = False to use green/red like the other cards.
 KOREAN_UP_IS_RED = True
 KOREAN_UP, KOREAN_DOWN = ("#e0313f", "#2f6fdb") if KOREAN_UP_IS_RED else ("#16a34a", "#e5484d")
 KOREAN_MA_COLORS = ["#f2c94c", "#9aa5b1", "#7fd1b9", "#c9a7f0"]
-# A fixed colour for each of the other indices. S&P/TSX Composite gets Canadian red,
-# a clear red rather than the Korean raspberry, so it can't be mistaken for NASDAQ 100's green
-# or for KOSPI.
+# A fixed colour for each of the other indices. S&P/TSX Composite gets Canadian red
+# so it can't be mistaken for NASDAQ 100's green.
 OTHER_INDEX_COLORS = {
     "Dow Jones": "#4c9be8",          # blue
     "NASDAQ Composite": "#f5a623",   # orange
@@ -1323,6 +1322,27 @@ def fx_decimals(value: float) -> int:
     return 4 if abs(value) < 10 else 2
 
 
+FX_LOCAL_TZ = "America/Vancouver"
+
+
+def fx_today(series: pd.Series) -> pd.Series:
+    """Today's rates from midnight Vancouver time.
+
+    Yahoo starts a currency "day" at midnight UK time (the previous afternoon in
+    Vancouver), so its 1-day chart began around 4-5 PM. Shortly after midnight and on
+    weekends (when currency markets are closed) there's little or nothing since
+    midnight, so show the last 24 hours of trading instead.
+    """
+    if series.empty:
+        return series
+    local = series.tz_convert(FX_LOCAL_TZ) if series.index.tz else series
+    midnight = pd.Timestamp.now(tz=FX_LOCAL_TZ).normalize()
+    today = local[local.index >= midnight]
+    if len(today) >= 12:  # at least an hour of 5-minute prices
+        return today
+    return local[local.index > local.index.max() - pd.Timedelta(hours=24)]
+
+
 @st.cache_data(ttl=REFRESH_SECONDS)
 def fetch_fx_quotes(codes: tuple):
     """Latest CAD rate, previous close and today's 5-minute series per currency."""
@@ -1331,7 +1351,7 @@ def fetch_fx_quotes(codes: tuple):
         try:
             ticker = yf.Ticker(fx_symbol(code))
             info = ticker.fast_info
-            intraday = ticker.history(period="1d", interval="5m")["Close"].dropna()
+            intraday = fx_today(ticker.history(period="5d", interval="5m")["Close"].dropna())
             results[code] = {
                 "price": float(info["last_price"]),
                 "prev": float(info["previous_close"]),
@@ -1377,8 +1397,15 @@ def fx_dashboard(codes: tuple, cad_based: bool):
                     # Shown in CAD, a rise means the CAD weakened, so flip the colours
                     delta_color="normal" if cad_based else "inverse",
                 )
-                st.caption(fx_unit_text(code, cad_based) + " · today")
-                if isinstance(q["series"], pd.Series) and not q["series"].empty:
+                has_series = isinstance(q["series"], pd.Series) and not q["series"].empty
+                since_midnight = has_series and q["series"].index.min() >= (
+                    pd.Timestamp.now(tz=FX_LOCAL_TZ).normalize()
+                )
+                st.caption(
+                    fx_unit_text(code, cad_based)
+                    + (" · since midnight (Vancouver)" if since_midnight else " · last 24 h of trading")
+                )
+                if has_series:
                     series = fx_convert(q["series"], code, cad_based)
                     line_zoom(
                         series.to_frame("Rate"), 100,
