@@ -48,8 +48,19 @@ KOREAN_INDICES = set(KOREAN_COLORS)
 KOREAN_UP_IS_RED = True
 KOREAN_UP, KOREAN_DOWN = ("#e0313f", "#2f6fdb") if KOREAN_UP_IS_RED else ("#16a34a", "#e5484d")
 KOREAN_MA_COLORS = ["#f2c94c", "#9aa5b1", "#7fd1b9", "#c9a7f0"]
-# Colours for the other indices, minus the reds/pinks so nothing looks Korean by accident
-OTHER_INDEX_COLORS = ["#4c9be8", "#f5a623", "#50c878", "#9b59b6", "#1abc9c", "#e67e22", "#f1c40f", "#95a5a6"]
+# A fixed colour for each of the other indices. S&P/TSX Composite gets Canadian red,
+# a clear red rather than the Korean raspberry, so it can't be mistaken for NASDAQ 100's green
+# or for KOSPI.
+OTHER_INDEX_COLORS = {
+    "Dow Jones": "#4c9be8",          # blue
+    "NASDAQ Composite": "#f5a623",   # orange
+    "NASDAQ 100": "#50c878",         # green
+    "S&P 500": "#9b59b6",            # purple
+    "S&P/TSX Composite": "#ff3b30",  # Canadian red
+    "S&P/TSX Venture": "#a1887f",    # brown
+    "Russell 2000": "#f1c40f",       # yellow
+    "VIX (Volatility)": "#95a5a6",   # grey
+}
 
 
 def is_korean(name: str) -> bool:
@@ -60,9 +71,7 @@ def index_color(name: str) -> str:
     """A fixed colour per index, so each one looks the same in every chart."""
     if is_korean(name):
         return KOREAN_COLORS[name]
-    others = [n for n in INDICES if not is_korean(n)]
-    pos = others.index(name) if name in others else 0
-    return OTHER_INDEX_COLORS[pos % len(OTHER_INDEX_COLORS)]
+    return OTHER_INDEX_COLORS.get(name, SERIES_COLORS[0])
 
 PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
 PERIOD_OPTIONS = ["1M", "3M", "6M", "YTD", "TTM (1Y)", "3Y", "5Y", "Custom"]
