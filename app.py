@@ -10,14 +10,14 @@ import streamlit as st
 import yfinance as yf
 
 INDICES = {
+    "S&P 500": "^GSPC",
     "Dow Jones": "^DJI",
     "NASDAQ Composite": "^IXIC",
+    "Russell 2000": "^RUT",
     "NASDAQ 100": "^NDX",
-    "S&P 500": "^GSPC",
     "S&P/TSX Composite": "^GSPTSE",
     "S&P/TSX Venture": "^SPCDNX",
     "S&P/TSX SmallCap": "^SPTSES",
-    "Russell 2000": "^RUT",
     "VIX (Volatility)": "^VIX",
     "KOSPI": "^KS11",
     "KOSPI Large Cap": "KOSPI-2.KS",   # Yahoo: "KOSPI LargeSize Index"
