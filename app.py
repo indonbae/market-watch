@@ -26,7 +26,7 @@ INDICES = {
     "KOSDAQ": "^KQ11",
 }
 DEFAULT_SELECTION = [
-    "Dow Jones", "NASDAQ Composite", "NASDAQ 100", "S&P 500", "S&P/TSX Composite"
+    "S&P 500", "Dow Jones", "NASDAQ Composite", "Russell 2000"
 ]
 REFRESH_SECONDS = 60
 
