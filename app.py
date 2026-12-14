@@ -85,7 +85,7 @@ PERIOD_MONTHS = {"1M": 1, "3M": 3, "6M": 6, "TTM (1Y)": 12, "3Y": 36, "5Y": 60}
 PERIOD_OPTIONS = ["1M", "3M", "6M", "YTD", "TTM (1Y)", "3Y", "5Y", "Custom"]
 
 WATCHLIST_FILE = Path(__file__).with_name("watchlist.json")
-ASSET_TYPES = ["Stock", "Mutual fund"]
+ASSET_TYPES = ["Stock", "ETF", "Mutual fund"]
 
 st.set_page_config(page_title="Market Indices", page_icon="📈", layout="wide")
 
@@ -737,7 +737,7 @@ def market_movers():
     )
 
 
-# ---------- Watchlist (user-added stocks and mutual funds) ----------
+# ---------- Watchlist (user-added stocks, ETFs and mutual funds) ----------
 def _stock_quote(symbol: str) -> dict:
     """Live price vs. the official previous close, plus today's 5-minute series."""
     return yahoo_quote(symbol)
@@ -760,7 +760,10 @@ def _fund_quote(symbol: str) -> dict:
 
 @st.cache_data(ttl=REFRESH_SECONDS)
 def fetch_holding(symbol: str, asset_type: str):
-    """Quote one watchlist entry; None if the symbol can't be priced."""
+    """Quote one watchlist entry; None if the symbol can't be priced.
+
+    ETFs trade all day like stocks, so they get the same live quote and intraday chart.
+    """
     try:
         return _fund_quote(symbol) if asset_type == "Mutual fund" else _stock_quote(symbol)
     except Exception:
@@ -792,7 +795,7 @@ def fetch_name(symbol: str) -> str:
     return symbol
 
 
-SEARCH_TYPES = {"Mutual fund": {"MUTUALFUND"}, "Stock": {"EQUITY", "ETF"}}
+SEARCH_TYPES = {"Mutual fund": {"MUTUALFUND"}, "Stock": {"EQUITY"}, "ETF": {"ETF"}}
 
 
 @st.cache_data(ttl=24 * 60 * 60)
@@ -900,7 +903,7 @@ def add_to_watchlist(raw_symbol: str, asset_type: str, display: str = ""):
     if symbol is None:
         st.error(
             f"Couldn't find price data for **{code}**. Check the symbol and the type "
-            "(use `.TO` for TSX listings, e.g. `SHOP.TO`). For a Canadian mutual "
+            "(use `.TO` for TSX listings, e.g. `SHOP.TO` or the ETF `XIU.TO`). For a Canadian mutual "
             "fund, search the fund name on finance.yahoo.com and enter the symbol "
             "it shows (it looks like `0P0000XXXX.TO`)."
         )
@@ -918,7 +921,7 @@ def watchlist_controls():
     with st.form("add_holding", clear_on_submit=True):
         c1, c2, c3, c4 = st.columns([3, 2, 2, 1], vertical_alignment="bottom")
         symbol = c1.text_input(
-            "Ticker symbol or fund code", placeholder="e.g. AAPL, SHOP.TO, TDB902, 0P000071W8.TO"
+            "Ticker symbol or fund code", placeholder="e.g. AAPL, SPY, XIU.TO, TDB902, 0P000071W8.TO"
         )
         display = c2.text_input(
             "Show as (optional)", placeholder="e.g. TDB902",
@@ -1028,7 +1031,7 @@ def edit_display_names():
 @st.fragment(run_every=REFRESH_SECONDS)
 def watchlist_cards():
     if not st.session_state.watchlist:
-        st.info("Your watchlist is empty. Add a stock or mutual fund above.")
+        st.info("Your watchlist is empty. Add a stock, ETF or mutual fund above.")
         return
     items = visible_holdings()
     if not items:
@@ -1080,7 +1083,8 @@ def watchlist_page(ma_windows: list):
     trade_date = max(dates) if dates else dt.date.today()
     st.subheader(f"{trade_date:%A}, {trade_date:%B} {trade_date.day}, {trade_date.year}")
     st.caption(
-        "Stocks are compared with the previous close; mutual funds with the previous day's NAV."
+        "Stocks and ETFs are compared with the previous close; mutual funds with the "
+        "previous day's NAV."
     )
     show_flash()
     watchlist_controls()
