@@ -492,10 +492,11 @@ def history_section(
                     unsafe_allow_html=True,
                 )
                 ma_cols = [c for c in chart.columns if c != "Price"]
-                colors = {"Price": accent}
-                colors.update({c: KOREAN_MA_COLORS[j % len(KOREAN_MA_COLORS)]
-                               for j, c in enumerate(ma_cols)})
-                line_zoom(chart, 240, color_map=colors)
+                # A name of its own, so the `colors` argument isn't overwritten for later charts
+                korean_colors = {"Price": accent}
+                korean_colors.update({c: KOREAN_MA_COLORS[j % len(KOREAN_MA_COLORS)]
+                                      for j, c in enumerate(ma_cols)})
+                line_zoom(chart, 240, color_map=korean_colors)
             elif colors and name in colors:
                 # Price line in the series' own colour, moving averages in neutral tones
                 st.caption(name)
@@ -1437,6 +1438,28 @@ def fx_today(series: pd.Series) -> pd.Series:
     return local[local.index > local.index.max() - pd.Timedelta(hours=24)]
 
 
+def fx_price_and_prev(ticker) -> tuple:
+    """Rate and official previous close, as Yahoo's own currency pages show them.
+
+    fast_info["previous_close"] is the last 1-hour bar of the previous day, not the
+    official close (see yahoo_quote), so it isn't used. Yahoo's quote service comes
+    first; the official close from daily bars is the fallback.
+    """
+    try:
+        info = ticker.info or {}
+    except Exception:
+        info = {}
+    price = info.get("regularMarketPrice")
+    prev = info.get("regularMarketPreviousClose") or info.get("previousClose")
+    if price is None or not prev:
+        fast = ticker.fast_info
+        if price is None:
+            price = fast["last_price"]
+        if not prev:
+            prev = fast["regular_market_previous_close"]
+    return float(price), float(prev)
+
+
 @st.cache_data(ttl=REFRESH_SECONDS)
 def fetch_fx_quotes(codes: tuple):
     """Latest CAD rate, previous close and today's 5-minute series per currency."""
@@ -1444,13 +1467,9 @@ def fetch_fx_quotes(codes: tuple):
     for code in codes:
         try:
             ticker = yf.Ticker(fx_symbol(code))
-            info = ticker.fast_info
             intraday = fx_today(ticker.history(period="5d", interval="5m")["Close"].dropna())
-            results[code] = {
-                "price": float(info["last_price"]),
-                "prev": float(info["previous_close"]),
-                "series": intraday,
-            }
+            price, prev = fx_price_and_prev(ticker)
+            results[code] = {"price": price, "prev": prev, "series": intraday}
         except Exception:
             results[code] = None
     return results, dt.datetime.now()
