@@ -23,5 +23,25 @@
     "symbol": "0P000070R0.TO",
     "label": "TDB3042 -U.S. MONTHLY INCOME FUND (US$) - D",
     "type": "Mutual fund"
+  },
+  {
+    "symbol": "AIQ",
+    "label": "GLOBAL X ARTIFICIAL INTELLIGENCE & TECHNOLOGY",
+    "type": "ETF"
+  },
+  {
+    "symbol": "ARTY",
+    "label": "ISHARES FUTURE AI & TECH",
+    "type": "ETF"
+  },
+  {
+    "symbol": "SMH",
+    "label": "VANECK SEMICONDUCTOR",
+    "type": "ETF"
+  },
+  {
+    "symbol": "SOXX",
+    "label": "ISHARES SEMICONDUCTOR",
+    "type": "ETF"
   }
 ]
