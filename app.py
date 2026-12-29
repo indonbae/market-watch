@@ -129,10 +129,12 @@ div[data-baseweb="calendar"] * {{ color: {p['text']}; }}
     )
 
 
-def line_zoom(df: pd.DataFrame, height: int, color_map: dict = None):
+def line_zoom(df: pd.DataFrame, height: int, color_map: dict = None, prev_close: float = None):
     """Line chart whose y-axis fits the data instead of starting at zero.
 
     `color_map` (series name -> colour) pins colours; otherwise SERIES_COLORS is used.
+    `prev_close`, if given, adds a dashed line at the previous close. The y-axis always
+    includes it, so the chart agrees with the daily change shown on the card.
     """
     p = current_palette()
     data = df.copy()
@@ -166,7 +168,19 @@ def line_zoom(df: pd.DataFrame, height: int, color_map: dict = None):
             ),
             tooltip=["Date:T", "Series:N", alt.Tooltip("Value:Q", format=",.2f")],
         )
-        .properties(height=height)
+    )
+    if prev_close is not None and pd.notna(prev_close):
+        rule = (
+            alt.Chart(pd.DataFrame({"Value": [float(prev_close)]}))
+            .mark_rule(color=p["muted"], strokeDash=[4, 4], strokeWidth=1.5)
+            .encode(
+                y=alt.Y("Value:Q", title=None, scale=alt.Scale(zero=False)),
+                tooltip=[alt.Tooltip("Value:Q", title="Previous close", format=",.4~f")],
+            )
+        )
+        chart = rule + chart
+    chart = (
+        chart.properties(height=height)
         .configure(background=p["bg"])
         .configure_axis(
             labelColor=p["muted"], gridColor=p["grid"],
@@ -330,7 +344,7 @@ def live_dashboard(names: tuple):
         dates = [d for q in quotes.values() if (d := _session_date(q))]
     trade_date = max(dates) if dates else dt.date.today()
     st.subheader(f"{trade_date:%A}, {trade_date:%B} {trade_date.day}, {trade_date.year}")
-    note = "Daily change is measured against the previous close."
+    note = "Daily change is measured against the previous close (dashed line)."
     if any(is_korean(n) for n in names):
         note += (
             " Korean indices (KOSPI, KOSDAQ) use the Korean colour scheme"
@@ -352,14 +366,16 @@ def live_dashboard(names: tuple):
                     korean_card(name, q)
                     if isinstance(q["series"], pd.Series) and not q["series"].empty:
                         line_zoom(q["series"].to_frame("Price"), 100,
-                                  color_map={"Price": KOREAN_COLORS[name]})
+                                  color_map={"Price": KOREAN_COLORS[name]},
+                                  prev_close=q["price"] - q["change"])
                     continue
                 # A rising VIX means rising fear, so flip the colours
                 quote_card(name, q["price"], q["change"], q["pct"], inverse="VIX" in name)
                 if isinstance(q["series"], pd.Series) and not q["series"].empty:
                     # Same colour as this index in the Historical Performance charts
                     line_zoom(q["series"].to_frame("Price"), 100,
-                              color_map={"Price": index_color(name)})
+                              color_map={"Price": index_color(name)},
+                              prev_close=q["price"] - q["change"])
     st.caption(
         f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{REFRESH_SECONDS}s · data via Yahoo Finance, may be delayed ~15 min"
@@ -1066,7 +1082,11 @@ def watchlist_cards():
                 quote_card(label, q["price"], q["change"], q["pct"], tip=tip)
                 st.caption(kind + (" · last month" if kind == "Mutual fund" else " · today"))
                 if isinstance(q["series"], pd.Series) and not q["series"].empty:
-                    line_zoom(q["series"].to_frame("Price"), 100)
+                    # Fund charts cover a month, so yesterday's NAV isn't a useful reference there
+                    line_zoom(
+                        q["series"].to_frame("Price"), 100,
+                        prev_close=None if kind == "Mutual fund" else q["price"] - q["change"],
+                    )
     st.caption(
         f"Last updated {dt.datetime.now():%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{REFRESH_SECONDS}s · mutual fund NAVs update once a day after the close"
@@ -1084,7 +1104,7 @@ def watchlist_page(ma_windows: list):
     trade_date = max(dates) if dates else dt.date.today()
     st.subheader(f"{trade_date:%A}, {trade_date:%B} {trade_date.day}, {trade_date.year}")
     st.caption(
-        "Stocks and ETFs are compared with the previous close; mutual funds with the "
+        "Stocks and ETFs are compared with the previous close (dashed line); mutual funds with the "
         "previous day's NAV."
     )
     show_flash()
@@ -1480,7 +1500,7 @@ def fx_dashboard(codes: tuple, cad_based: bool):
     quotes, fetched_at = fetch_fx_quotes(codes)
     st.subheader("Live Rates")
     note = (
-        "Daily change is against the previous close. Green = Canadian dollar stronger, "
+        "Daily change is against the previous close (dashed line). Green = Canadian dollar stronger, "
         "red = weaker. Currencies trade around the clock on weekdays."
     )
     if not cad_based and any(c in FX_UNITS for c in codes):
@@ -1518,6 +1538,7 @@ def fx_dashboard(codes: tuple, cad_based: bool):
                     line_zoom(
                         series.to_frame("Rate"), 100,
                         color_map={"Rate": FX_COLORS[code]},
+                        prev_close=prev,
                     )
     st.caption(
         f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every "
@@ -1852,7 +1873,8 @@ def overview_scorecards():
                 accent_card(lead, q, index_color(lead), r["badge"], r["currency"], r["place"],
                             up=up, down=down)
             if q is not None and isinstance(q["series"], pd.Series) and not q["series"].empty:
-                line_zoom(q["series"].to_frame("Price"), 110, color_map={"Price": index_color(lead)})
+                line_zoom(q["series"].to_frame("Price"), 110, color_map={"Price": index_color(lead)},
+                          prev_close=q["price"] - q["change"])
             else:
                 st.markdown("<div style='height:110px'></div>", unsafe_allow_html=True)
 
@@ -1867,7 +1889,7 @@ def overview_scorecards():
             )
     st.caption(
         f"Last updated {fetched_at:%Y-%m-%d %H:%M:%S} · refreshes every {REFRESH_SECONDS}s · "
-        "open/closed uses regular hours and doesn't know about holidays · "
+        "dashed line = previous close · open/closed uses regular hours and doesn't know about holidays · "
         "data via Yahoo Finance, may be delayed ~15 min"
     )
 
