@@ -43,5 +43,15 @@
     "symbol": "SOXX",
     "label": "ISHARES SEMICONDUCTOR",
     "type": "ETF"
+  },
+  {
+    "symbol": "TDB.TO",
+    "label": "TD CANADIAN AGGREGATE BOND INDEX",
+    "type": "ETF"
+  },
+  {
+    "symbol": "TCSB.TO",
+    "label": "TD SELECT SHORT TERM CORPORATE BOND LADDER",
+    "type": "ETF"
   }
 ]
