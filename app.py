@@ -1045,6 +1045,26 @@ def edit_display_names():
     )
 
 
+def holding_label(item: dict) -> tuple:
+    """(card title, hover text) for a watchlist entry."""
+    symbol = item["symbol"]
+    name = fetch_name(symbol)
+    # Yahoo sometimes "names" Canadian funds as "(0P000071W8.TO)"; treat that as no name
+    if name.strip("()[] ").upper() == symbol.upper():
+        name = symbol
+    shown = label_of(item)
+    # Yahoo symbol first, then the user's code (e.g. "0P000071W8.TO · TDB902").
+    # With no separate code, show Yahoo's name instead, unless it just repeats the ID.
+    if shown.upper() not in (symbol.upper(), symbol.upper().split(".")[0]):
+        label = f"{symbol} · {shown}"
+    elif name.upper() != symbol.upper():
+        label = f"{symbol} · {name}"
+    else:
+        label = symbol
+    tip = f"{name} ({symbol})" if name.upper() != symbol.upper() else symbol
+    return label, tip
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def watchlist_cards():
     if not st.session_state.watchlist:
@@ -1061,20 +1081,7 @@ def watchlist_cards():
             symbol, kind = item["symbol"], item["type"]
             q = fetch_holding(symbol, kind)
             with col:
-                name = fetch_name(symbol)
-                # Yahoo sometimes "names" Canadian funds as "(0P000071W8.TO)"; treat that as no name
-                if name.strip("()[] ").upper() == symbol.upper():
-                    name = symbol
-                shown = label_of(item)
-                # Yahoo symbol first, then the user's code (e.g. "0P000071W8.TO · TDB902").
-                # With no separate code, show Yahoo's name instead, unless it just repeats the ID.
-                if shown.upper() not in (symbol.upper(), symbol.upper().split(".")[0]):
-                    label = f"{symbol} · {shown}"
-                elif name.upper() != symbol.upper():
-                    label = f"{symbol} · {name}"
-                else:
-                    label = symbol
-                tip = f"{name} ({symbol})" if name.upper() != symbol.upper() else symbol
+                label, tip = holding_label(item)
                 if q is None:
                     st.metric(label, "N/A", help=tip)
                     st.caption(f"{kind} · data unavailable")
@@ -1214,7 +1221,8 @@ NEWS_TOPIC_COLORS = {
     "US": "#4c9be8", "Canada": "#e67e22", "Korea": KOREAN_COLORS["KOSPI"],
     "AT&T": "#1abc9c", "Cboe": "#9b59b6",
 }
-NEWS_STOCKS = {"AT&T": "T", "Cboe": "CBOE"}  # quote strip at the top of the page
+# Price strip at the top of the page: type button -> watchlist asset type (None = every type)
+NEWS_HOLDING_TYPES = {"All": None, "Stocks": "Stock", "ETFs": "ETF", "Mutual funds": "Mutual fund"}
 
 
 def _news_time(value):
@@ -1371,23 +1379,102 @@ def news_feed():
     )
 
 
+def _news_holdings(type_label: str) -> list:
+    """Watchlist entries of the chosen type, whether or not they're ticked on My Watchlist."""
+    kind = NEWS_HOLDING_TYPES[type_label]
+    return [i for i in st.session_state.watchlist if kind is None or i["type"] == kind]
+
+
+def _remember_news_type():
+    st.session_state["_news_type_keep"] = st.session_state["news_type"]
+
+
+def _remember_news_choice(type_label: str, key: str):
+    # Only the holdings on offer change; choices made under the other types are kept
+    offered = {i["symbol"] for i in _news_holdings(type_label)}
+    chosen = set(st.session_state.get(key) or [])
+    hidden = st.session_state.get("news_hidden", set())
+    st.session_state["news_hidden"] = (hidden - offered) | (offered - chosen)
+
+
+def _news_show_all(type_label: str, show: bool):
+    offered = {i["symbol"] for i in _news_holdings(type_label)}
+    hidden = st.session_state.get("news_hidden", set())
+    st.session_state["news_hidden"] = hidden - offered if show else hidden | offered
+
+
+def news_holdings_picker() -> list:
+    """Choose a type, then the watchlist holdings to price; returns the chosen entries."""
+    # Streamlit forgets a widget's value while its page is hidden, so restore it
+    if "news_type" not in st.session_state:
+        st.session_state["news_type"] = st.session_state.get("_news_type_keep", "All")
+    type_label = st.radio(
+        "Holding type", list(NEWS_HOLDING_TYPES), horizontal=True, key="news_type",
+        on_change=_remember_news_type, label_visibility="collapsed",
+    )
+    items = _news_holdings(type_label)
+    if not items:
+        st.info(f"There are no {type_label if type_label == 'ETFs' else type_label.lower()} in your watchlist. Add them on the My Watchlist page.")
+        return []
+
+    # Options are Yahoo symbols (always unique), displayed as the user's own codes
+    names = {i["symbol"]: label_of(i) for i in items}
+    hidden = st.session_state.get("news_hidden", set())
+    wanted = [symbol for symbol in names if symbol not in hidden]
+    key = f"news_sel_{type_label}"
+    if st.session_state.get(key) != wanted:
+        st.session_state[key] = wanted
+
+    c1, c2, c3 = st.columns([8, 1, 1], vertical_alignment="center")
+    options = dict(
+        options=list(names), format_func=lambda symbol: names.get(symbol, symbol), key=key,
+        on_change=_remember_news_choice, args=(type_label, key), label_visibility="collapsed",
+    )
+    with c1:
+        if hasattr(st, "pills"):  # Streamlit 1.40+
+            st.pills("Show prices for", selection_mode="multi", **options)
+        else:
+            st.multiselect("Show prices for", **options)
+    c2.button("All", key="news_all", on_click=_news_show_all, args=(type_label, True),
+              use_container_width=True)
+    c3.button("None", key="news_none", on_click=_news_show_all, args=(type_label, False),
+              use_container_width=True)
+    return [i for i in items if i["symbol"] in wanted]
+
+
 @st.fragment(run_every=REFRESH_SECONDS)
 def news_quotes():
-    """AT&T and Cboe prices beside the news."""
-    cols = st.columns(4)
-    for col, (name, symbol) in zip(cols, NEWS_STOCKS.items()):
-        q = fetch_holding(symbol, "Stock")
-        with col:
-            if q is None:
-                st.metric(f"{name} ({symbol})", "N/A")
-            else:
-                quote_card(f"{name} ({symbol})", q["price"], q["change"], q["pct"])
+    """Latest prices of the watchlist holdings picked on this page."""
+    st.markdown("**My Watchlist prices**")
+    if not st.session_state.watchlist:
+        st.info("Your watchlist is empty. Add a stock, ETF or mutual fund on the My Watchlist page.")
+        return
+    items = news_holdings_picker()
+    for start in range(0, len(items), 4):
+        cols = st.columns(4)
+        for col, item in zip(cols, items[start:start + 4]):
+            kind = item["type"]
+            q = fetch_holding(item["symbol"], kind)
+            label, tip = holding_label(item)
+            with col:
+                if q is None:
+                    st.metric(label, "N/A", help=tip)
+                    st.caption(f"{kind} · data unavailable")
+                    continue
+                quote_card(label, q["price"], q["change"], q["pct"], tip=tip)
+                # The day the price belongs to; fund NAVs are often a day or more old
+                day = _session_date(q)
+                st.caption(
+                    kind + (" · NAV" if kind == "Mutual fund" else "")
+                    + (f" · {day:%a %b} {day.day}" if day else "")
+                )
 
 
 def news_page():
     st.subheader("Latest Market News")
     st.caption("US, Canadian and Korean equity markets, plus AT&T and Cboe Global Markets.")
     news_quotes()
+    st.divider()
     news_feed()
 
 
