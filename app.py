@@ -3,11 +3,14 @@ import html
 import json
 import re
 import threading
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote_plus, urlparse
 
 import altair as alt
 import pandas as pd
+import requests
 import streamlit as st
 import yfinance as yf
 from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
@@ -1310,6 +1313,117 @@ def fetch_topic_news(topic: str) -> list:
     return fetch_news(tuple(src["tickers"]), tuple(src["queries"]), NEWS_MAX_AGE_DAYS)
 
 
+# ---------- News for Canadian mutual funds (TD, Morningstar, Globe and Mail) ----------
+# Yahoo has little on Canadian funds, so their news also comes from these sites, through
+# Google News' RSS feed: the sites have no fund feeds and tend to block scripts.
+# SEDAR+ holds filings rather than news and can't be searched this way, so it gets a link.
+FUND_NEWS_SITES = ["td.com", "morningstar.ca", "global.morningstar.com", "theglobeandmail.com"]
+FUND_NEWS_MAX_AGE_DAYS = 90
+# (start of the fund's name, start of its fund code, what to search for). Stories naming a
+# single fund are rare, so news about the company that runs it is included too.
+FUND_COMPANIES = [
+    ("TD", "TDB", ["TD Asset Management", "TD Mutual Funds"]),
+    ("RBC", "RBF", ["RBC Global Asset Management"]),
+    ("PH&N", "PHN", ["RBC Global Asset Management"]),
+    ("BMO", "BMO", ["BMO Global Asset Management", "BMO Mutual Funds"]),
+    ("CIBC", "CIB", ["CIBC Asset Management"]),
+    ("Scotia", "BNS", ["Scotia Global Asset Management", "ScotiaFunds"]),
+    ("Dynamic", "DYN", ["Dynamic Funds"]),
+    ("Fidelity", "FID", ["Fidelity Investments Canada", "Fidelity Canada"]),
+    ("Mackenzie", "MFC", ["Mackenzie Investments"]),
+    ("CI", "CIG", ["CI Global Asset Management"]),
+    ("AGF", "AGF", ["AGF Investments"]),
+    ("Mawer", "MAW", ["Mawer Investment Management"]),
+]
+
+
+def is_canadian_fund(item) -> bool:
+    return bool(item) and item["type"] == "Mutual fund" and item["symbol"].endswith(".TO")
+
+
+def fund_search_terms(item: dict) -> tuple:
+    """(phrases naming the fund itself, phrases naming the company that runs it)."""
+    name, code = holding_name(item["symbol"]), label_of(item)
+    terms = []
+    if name != item["symbol"]:
+        # "TD Balanced Growth Fund - I" -> "TD Balanced Growth Fund": stories skip the series
+        terms.append(re.split(r"\s+[-–]\s+|\s+(?:Series|Ser|Class)\b|\s*\(", name)[0].strip())
+    if not code.startswith("0P") and code not in terms:
+        terms.append(code)
+    for start, prefix, phrases in FUND_COMPANIES:
+        if re.match(rf"{re.escape(start)}\b", name, re.I) or re.match(rf"{prefix}\d", code):
+            return terms, phrases
+    return terms, []
+
+
+@st.cache_data(ttl=30 * 60, show_spinner=False)
+def fetch_site_news(phrases: tuple) -> list:
+    """Headlines from FUND_NEWS_SITES containing any of the exact phrases (empty if none)."""
+    query = (
+        "(" + " OR ".join(f'"{p}"' for p in phrases) + ") ("
+        + " OR ".join(f"site:{site}" for site in FUND_NEWS_SITES)
+        + f") when:{FUND_NEWS_MAX_AGE_DAYS}d"
+    )
+    try:
+        resp = requests.get(
+            "https://news.google.com/rss/search",
+            params={"q": query, "hl": "en-CA", "gl": "CA", "ceid": "CA:en"},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=10,
+        )
+        resp.raise_for_status()
+        entries = ET.fromstring(resp.content).findall(".//item")
+    except (requests.RequestException, ET.ParseError) as e:
+        print(f"Fund news for {phrases} failed: {e!r}")
+        return []
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=FUND_NEWS_MAX_AGE_DAYS)
+    items = []
+    for entry in entries:
+        source = entry.find("source")
+        publisher = (source.text or "").strip() if source is not None else ""
+        host = urlparse(source.get("url") or "").hostname if source is not None else None
+        if host and not any(host == d or host.endswith("." + d) for d in
+                            ("td.com", "morningstar.ca", "morningstar.com", "theglobeandmail.com")):
+            continue
+        title = (entry.findtext("title") or "").strip()
+        if publisher:
+            title = title.removesuffix(f" - {publisher}")  # Google adds the site to the title
+        item = _parse_news({
+            "title": title, "link": (entry.findtext("link") or "").strip(),
+            "publisher": publisher, "pubDate": entry.findtext("pubDate"),
+        })
+        if item and (item["time"] is None or item["time"] >= cutoff):
+            items.append(item)
+    return items
+
+
+def fund_links(items: list):
+    """Links that look each fund up on the fund sites, for what the headlines miss."""
+    p = current_palette()
+    rows = ""
+    for item in items:
+        terms, company = fund_search_terms(item)
+        if not terms:
+            continue
+        search = " OR ".join(f'"{t}"' for t in terms)
+        sites = [("Morningstar", "morningstar.ca"), ("Globe and Mail", "theglobeandmail.com/investing")]
+        if not company or company[0].startswith("TD "):
+            sites.insert(0, ("TD", "td.com"))
+        links = [(n, f"https://www.google.com/search?q={quote_plus(f'{search} site:{d}')}")
+                 for n, d in sites]
+        links.append(("SEDAR+ filings", "https://www.sedarplus.ca/"))
+        rows += (
+            f"<div style='font-size:0.85rem;color:{p['muted']};padding:2px 0'>"
+            f"<b>{html.escape(terms[-1])}</b> · look up on "
+            + " · ".join(
+                f"<a href='{html.escape(u, quote=True)}' target='_blank' rel='noopener'>{n}</a>"
+                for n, u in links
+            )
+            + "</div>"
+        )
+    if rows:
+        st.markdown(rows, unsafe_allow_html=True)
+
+
 def _ago(ts) -> str:
     if ts is None:
         return ""
@@ -1423,7 +1537,13 @@ def _choice_news(choice: str, item) -> list:
     name = holding_name(symbol)
     query = name if name != symbol else label_of(item)
     queries = () if query.startswith("0P") else (query,)
-    return fetch_news((symbol,), queries, NEWS_HOLDING_MAX_AGE_DAYS)
+    stories = fetch_news((symbol,), queries, NEWS_HOLDING_MAX_AGE_DAYS)
+    if is_canadian_fund(item):
+        # Separate searches, so company news (shared by its funds) is only fetched once
+        for phrases in fund_search_terms(item):
+            if phrases:
+                stories = stories + fetch_site_news(tuple(phrases))
+    return stories
 
 
 @st.fragment(run_every=NEWS_REFRESH_SECONDS)
@@ -1453,7 +1573,7 @@ def news_feed(choices: dict, picked: list):
 
     empty = [choices[c]["name"] for c, stories in zip(wanted, found) if not stories]
     if NEWS_ALL not in picked and empty:
-        st.info("Yahoo Finance has no recent headlines for " + ", ".join(empty) + ".")
+        st.info("No recent headlines found for " + ", ".join(empty) + ".")
     elif not items:
         st.info("No headlines available right now. Yahoo Finance may be busy; this retries automatically.")
     if items:
@@ -1462,6 +1582,8 @@ def news_feed(choices: dict, picked: list):
         f"Last updated {dt.datetime.now():%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{NEWS_REFRESH_SECONDS // 60} min · headlines via Yahoo Finance from the past "
         f"{NEWS_MAX_AGE_DAYS} days ({NEWS_HOLDING_MAX_AGE_DAYS} for watchlist holdings) · "
+        f"Canadian mutual funds also use TD, Morningstar and The Globe and Mail via Google News, "
+        f"past {FUND_NEWS_MAX_AGE_DAYS} days · "
         f"“NEW” = published in the last {BREAKING_MINUTES} min"
     )
 
@@ -1500,6 +1622,7 @@ def news_page():
     to_price = [choices[c]["item"] for c in picked if c in choices and choices[c]["item"]]
     if to_price:
         news_quotes(to_price)
+        fund_links([i for i in to_price if is_canadian_fund(i)])
         st.divider()
     news_feed(choices, picked)
 
