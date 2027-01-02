@@ -1216,7 +1216,7 @@ def watchlist_picker():
 
 # ---------- Market news ----------
 NEWS_REFRESH_SECONDS = 300
-NEWS_MAX_AGE_DAYS = 7
+NEWS_MAX_AGE_DAYS = 6  # older (or undated) headlines are never shown
 NEWS_SHOW = 40
 BREAKING_MINUTES = 60  # headlines newer than this get a "NEW" tag
 # Where each topic's headlines come from: Yahoo news for these symbols, plus Yahoo news search.
@@ -1233,8 +1233,6 @@ NEWS_TOPIC_COLORS = {
 }
 NEWS_STOCKS = {"AT&T": "T", "Cboe": "CBOE"}  # topics that are also a stock with a price
 NEWS_HOLDING_COLOR = "#64748b"  # tag colour for watchlist holdings
-# Single holdings, funds above all, make the news less often than whole markets
-NEWS_HOLDING_MAX_AGE_DAYS = 30
 NEWS_ALL = "All"
 # Exact phrases each fixed topic is searched for on Google News, and the country edition
 NEWS_GOOGLE = {
@@ -1308,7 +1306,7 @@ def fetch_news(tickers: tuple, queries: tuple, max_age_days: int) -> list:
         key = item["title"].lower()
         if key in seen or item["link"] in seen:
             continue
-        if item["time"] is not None and item["time"] < cutoff:
+        if item["time"] is None or item["time"] < cutoff:
             continue
         seen.update({key, item["link"]})
         items.append(item)
@@ -1321,7 +1319,6 @@ def fetch_news(tickers: tuple, queries: tuple, max_age_days: int) -> list:
 # Google News' RSS feed: the sites have no fund feeds and tend to block scripts.
 # SEDAR+ holds filings rather than news and can't be searched this way, so it gets a link.
 FUND_NEWS_SITES = ["td.com", "morningstar.ca", "global.morningstar.com", "theglobeandmail.com"]
-FUND_NEWS_MAX_AGE_DAYS = 90
 # (start of the fund's name, start of its fund code, what to search for). Stories naming a
 # single fund are rare, so news about the company that runs it is included too.
 FUND_COMPANIES = [
@@ -1388,7 +1385,7 @@ def fund_search_terms(item: dict) -> tuple:
 
 @st.cache_data(ttl=15 * 60, show_spinner=False)
 def fetch_google_news(phrases: tuple, sites: tuple = (), country: str = "US",
-                      days: int = FUND_NEWS_MAX_AGE_DAYS, extra: str = "") -> list:
+                      days: int = NEWS_MAX_AGE_DAYS, extra: str = "") -> list:
     """Google News headlines containing any of the exact phrases (empty if none).
 
     `sites` limits the search to those websites; `extra` adds words to narrow it.
@@ -1426,7 +1423,7 @@ def fetch_google_news(phrases: tuple, sites: tuple = (), country: str = "US",
             "title": title, "link": (entry.findtext("link") or "").strip(),
             "publisher": publisher, "pubDate": entry.findtext("pubDate"),
         })
-        if item and (item["time"] is None or item["time"] >= cutoff):
+        if item and item["time"] is not None and item["time"] >= cutoff:
             items.append(item)
         if len(items) >= GOOGLE_MAX_STORIES:
             break
@@ -1624,7 +1621,7 @@ def _choice_news(choice: str, item) -> list:
     name = holding_name(symbol)
     query = name if name != symbol else label_of(item)
     queries = () if query.startswith("0P") else (query,)
-    stories = fetch_news((symbol,), queries, NEWS_HOLDING_MAX_AGE_DAYS)
+    stories = fetch_news((symbol,), queries, NEWS_MAX_AGE_DAYS)
     if has_fund_sites(item):
         us = us_fund_company(item)
         sites, country = ((us[2],), "US") if us else (tuple(FUND_NEWS_SITES), "CA")
@@ -1632,12 +1629,11 @@ def _choice_news(choice: str, item) -> list:
         for phrases in fund_search_terms(item):
             if phrases:
                 stories = stories + fetch_google_news(tuple(phrases), sites, country)
-    # And all of Google News; funds make headlines less often, so look back further
+    # And all of Google News
     terms, extra = google_terms(item)
     if terms:
         stories = stories + fetch_google_news(
             tuple(terms), country="CA" if symbol.endswith(".TO") else "US", extra=extra,
-            days=FUND_NEWS_MAX_AGE_DAYS if item["type"] == "Mutual fund" else NEWS_HOLDING_MAX_AGE_DAYS,
         )
     return merge_stories(stories)
 
@@ -1664,7 +1660,7 @@ def news_feed(choices: dict, picked: list):
             elif name not in merged[key]["topics"]:
                 merged[key]["topics"].append(name)
     # Newest stories win, but every pick keeps a few places: otherwise the constant market
-    # and AT&T news would push out a fund whose latest story is a few weeks old
+    # and AT&T news would push out a fund whose latest story is a few days old
     share = max(1, NEWS_SHOW // (2 * len(wanted)))
     kept = {it["title"].lower() for stories in found for it in stories[:share]}
     newest = merge_stories(list(merged.values()))
@@ -1676,7 +1672,7 @@ def news_feed(choices: dict, picked: list):
 
     empty = [choices[c]["name"] for c, stories in zip(wanted, found) if not stories]
     if NEWS_ALL not in picked and empty:
-        st.info("No recent headlines found for " + ", ".join(empty) + ".")
+        st.info(f"No headlines in the past {NEWS_MAX_AGE_DAYS} days for " + ", ".join(empty) + ".")
     elif not items:
         st.info("No headlines available right now. The news services may be busy; this retries automatically.")
     if items:
@@ -1684,8 +1680,7 @@ def news_feed(choices: dict, picked: list):
     st.caption(
         f"Last updated {dt.datetime.now():%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{NEWS_REFRESH_SECONDS // 60} min · headlines via Yahoo Finance and Google News from the "
-        f"past {NEWS_MAX_AGE_DAYS} days ({NEWS_HOLDING_MAX_AGE_DAYS} for watchlist holdings, up to "
-        f"{FUND_NEWS_MAX_AGE_DAYS} for mutual funds) · "
+        f"past {NEWS_MAX_AGE_DAYS} days · "
         f"“NEW” = published in the last {BREAKING_MINUTES} min"
     )
 
