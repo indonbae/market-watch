@@ -2,12 +2,15 @@ import datetime as dt
 import html
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 
 INDICES = {
     "S&P 500": "^GSPC",
@@ -1045,13 +1048,17 @@ def edit_display_names():
     )
 
 
+def holding_name(symbol: str) -> str:
+    """Yahoo's name for a symbol, or the symbol itself if it has none."""
+    name = fetch_name(symbol)
+    # Yahoo sometimes "names" Canadian funds as "(0P000071W8.TO)"; treat that as no name
+    return symbol if name.strip("()[] ").upper() == symbol.upper() else name
+
+
 def holding_label(item: dict) -> tuple:
     """(card title, hover text) for a watchlist entry."""
     symbol = item["symbol"]
-    name = fetch_name(symbol)
-    # Yahoo sometimes "names" Canadian funds as "(0P000071W8.TO)"; treat that as no name
-    if name.strip("()[] ").upper() == symbol.upper():
-        name = symbol
+    name = holding_name(symbol)
     shown = label_of(item)
     # Yahoo symbol first, then the user's code (e.g. "0P000071W8.TO · TDB902").
     # With no separate code, show Yahoo's name instead, unless it just repeats the ID.
@@ -1221,8 +1228,11 @@ NEWS_TOPIC_COLORS = {
     "US": "#4c9be8", "Canada": "#e67e22", "Korea": KOREAN_COLORS["KOSPI"],
     "AT&T": "#1abc9c", "Cboe": "#9b59b6",
 }
-# Price strip at the top of the page: type button -> watchlist asset type (None = every type)
-NEWS_HOLDING_TYPES = {"All": None, "Stocks": "Stock", "ETFs": "ETF", "Mutual funds": "Mutual fund"}
+NEWS_STOCKS = {"AT&T": "T", "Cboe": "CBOE"}  # topics that are also a stock with a price
+NEWS_HOLDING_COLOR = "#64748b"  # tag colour for watchlist holdings
+# Single holdings, funds above all, make the news less often than whole markets
+NEWS_HOLDING_MAX_AGE_DAYS = 30
+NEWS_ALL = "All"
 
 
 def _news_time(value):
@@ -1262,23 +1272,22 @@ def _parse_news(raw: dict):
     }
 
 
-@st.cache_data(ttl=NEWS_REFRESH_SECONDS)
-def fetch_topic_news(topic: str) -> list:
-    """Recent headlines for one topic, newest first (empty list if Yahoo returns nothing)."""
-    src = NEWS_TOPICS[topic]
+@st.cache_data(ttl=NEWS_REFRESH_SECONDS, show_spinner=False)
+def fetch_news(tickers: tuple, queries: tuple, max_age_days: int) -> list:
+    """Recent headlines for some symbols and searches, newest first (empty if none)."""
     raw = []
-    for symbol in src["tickers"]:
+    for symbol in tickers:
         try:
             raw += yf.Ticker(symbol).get_news(count=20) or []
         except Exception as e:
             print(f"News for {symbol} failed: {e!r}")
-    for query in src["queries"]:
+    for query in queries:
         try:
             raw += yf.Search(query, max_results=0, news_count=15).news or []
         except Exception as e:
             print(f"News search '{query}' failed: {e!r}")
 
-    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=NEWS_MAX_AGE_DAYS)
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=max_age_days)
     items, seen = [], set()
     for r in raw:
         item = _parse_news(r)
@@ -1293,6 +1302,12 @@ def fetch_topic_news(topic: str) -> list:
         items.append(item)
     items.sort(key=lambda i: i["time"] or pd.Timestamp(0, tz="UTC"), reverse=True)
     return items
+
+
+def fetch_topic_news(topic: str) -> list:
+    """Recent headlines for one of NEWS_TOPICS."""
+    src = NEWS_TOPICS[topic]
+    return fetch_news(tuple(src["tickers"]), tuple(src["queries"]), NEWS_MAX_AGE_DAYS)
 
 
 def _ago(ts) -> str:
@@ -1314,7 +1329,7 @@ def news_list(items: list):
     rows = ""
     for it in items:
         chips = "".join(
-            f"<span style='background:{NEWS_TOPIC_COLORS[t]};color:#fff;font-size:0.65rem;"
+            f"<span style='background:{NEWS_TOPIC_COLORS.get(t, NEWS_HOLDING_COLOR)};color:#fff;font-size:0.65rem;"
             f"font-weight:600;padding:1px 7px;border-radius:8px;margin-right:4px'>"
             f"{html.escape(t)}</span>"
             for t in it["topics"]
@@ -1345,111 +1360,115 @@ def news_list(items: list):
     st.markdown(rows, unsafe_allow_html=True)
 
 
-@st.fragment(run_every=NEWS_REFRESH_SECONDS)
-def news_feed():
-    topics = list(NEWS_TOPICS)
-    choice = st.radio(
-        "Topic", ["All"] + topics, horizontal=True, key="news_topic",
+def news_choices() -> dict:
+    """What the news can be filtered by: the fixed topics, then every watchlist holding.
+
+    Maps an id (topic name or Yahoo symbol) to {"name", "item"}; `item` is the holding to
+    price, or None for a whole market.
+    """
+    choices = {}
+    for topic in NEWS_TOPICS:
+        symbol = NEWS_STOCKS.get(topic)
+        choices[topic] = {
+            "name": topic, "item": {"symbol": symbol, "type": "Stock"} if symbol else None,
+        }
+    for item in st.session_state.watchlist:
+        symbol = item["symbol"]
+        if symbol in NEWS_STOCKS.values():
+            continue  # already offered as AT&T or Cboe
+        name = label_of(item)
+        if name == symbol and symbol.startswith("0P"):
+            name = holding_name(symbol)  # a fund's name says more than Yahoo's 0P... ID
+        choices[symbol] = {"name": name, "item": item}
+    return choices
+
+
+def _remember_news_picks():
+    """Keep "All" and single picks from being on together; nothing picked means All."""
+    before = st.session_state.get("_news_keep", [NEWS_ALL])
+    now = list(st.session_state.get("news_sel") or [])
+    if not now or (NEWS_ALL in now and NEWS_ALL not in before):
+        now = [NEWS_ALL]
+    elif len(now) > 1:
+        now = [c for c in now if c != NEWS_ALL]
+    st.session_state["_news_keep"] = now
+
+
+def news_picker(choices: dict) -> list:
+    """Buttons for All, the markets and every watchlist holding; returns the ids picked."""
+    ids = [NEWS_ALL] + list(choices)
+    kept = st.session_state.get("_news_keep", [NEWS_ALL])
+    wanted = [c for c in ids if c in kept] or [NEWS_ALL]  # drops holdings since removed
+    st.session_state["_news_keep"] = wanted
+    if st.session_state.get("news_sel") != wanted:
+        st.session_state["news_sel"] = wanted
+    options = dict(
+        options=ids, key="news_sel", on_change=_remember_news_picks,
+        format_func=lambda c: choices[c]["name"] if c in choices else c,
         label_visibility="collapsed",
     )
-    wanted = topics if choice == "All" else [choice]
+    if hasattr(st, "pills"):  # Streamlit 1.40+
+        st.pills("News about", selection_mode="multi", **options)
+    else:
+        st.multiselect("News about", **options)
+    return wanted
 
-    # Merge topics; a story that shows up under several topics gets all their tags
+
+def _choice_news(choice: str, item) -> list:
+    """Headlines for one pick: a fixed topic or a watchlist holding."""
+    if choice in NEWS_TOPICS:
+        return fetch_topic_news(choice)
+    # Search by name too: Yahoo ties few stories to fund symbols
+    symbol = item["symbol"]
+    name = holding_name(symbol)
+    query = name if name != symbol else label_of(item)
+    queries = () if query.startswith("0P") else (query,)
+    return fetch_news((symbol,), queries, NEWS_HOLDING_MAX_AGE_DAYS)
+
+
+@st.fragment(run_every=NEWS_REFRESH_SECONDS)
+def news_feed(choices: dict, picked: list):
+    wanted = list(choices) if NEWS_ALL in picked else picked
+
+    # Fetch several picks at once, since "All" covers the whole watchlist
+    ctx = get_script_run_ctx()
+    with st.spinner("Getting headlines…"), ThreadPoolExecutor(
+        max_workers=6, initializer=lambda: add_script_run_ctx(threading.current_thread(), ctx)
+    ) as pool:
+        found = list(pool.map(lambda c: _choice_news(c, choices[c]["item"]), wanted))
+
+    # Merge picks; a story that shows up under several of them gets all their tags
     merged = {}
-    for topic in wanted:
-        for it in fetch_topic_news(topic):
+    for choice, stories in zip(wanted, found):
+        name = choices[choice]["name"]
+        for it in stories:
             key = it["title"].lower()
-            if key in merged:
-                if topic not in merged[key]["topics"]:
-                    merged[key]["topics"].append(topic)
-            else:
-                merged[key] = {**it, "topics": [topic]}
+            if key not in merged:
+                merged[key] = {**it, "topics": [name]}
+            elif name not in merged[key]["topics"]:
+                merged[key]["topics"].append(name)
     items = sorted(
         merged.values(), key=lambda i: i["time"] or pd.Timestamp(0, tz="UTC"), reverse=True
     )[:NEWS_SHOW]
 
-    if not items:
+    empty = [choices[c]["name"] for c, stories in zip(wanted, found) if not stories]
+    if NEWS_ALL not in picked and empty:
+        st.info("Yahoo Finance has no recent headlines for " + ", ".join(empty) + ".")
+    elif not items:
         st.info("No headlines available right now. Yahoo Finance may be busy; this retries automatically.")
-    else:
+    if items:
         news_list(items)
     st.caption(
         f"Last updated {dt.datetime.now():%Y-%m-%d %H:%M:%S} · refreshes every "
         f"{NEWS_REFRESH_SECONDS // 60} min · headlines via Yahoo Finance from the past "
-        f"{NEWS_MAX_AGE_DAYS} days · “NEW” = published in the last {BREAKING_MINUTES} min"
+        f"{NEWS_MAX_AGE_DAYS} days ({NEWS_HOLDING_MAX_AGE_DAYS} for watchlist holdings) · "
+        f"“NEW” = published in the last {BREAKING_MINUTES} min"
     )
-
-
-def _news_holdings(type_label: str) -> list:
-    """Watchlist entries of the chosen type, whether or not they're ticked on My Watchlist."""
-    kind = NEWS_HOLDING_TYPES[type_label]
-    return [i for i in st.session_state.watchlist if kind is None or i["type"] == kind]
-
-
-def _remember_news_type():
-    st.session_state["_news_type_keep"] = st.session_state["news_type"]
-
-
-def _remember_news_choice(type_label: str, key: str):
-    # Only the holdings on offer change; choices made under the other types are kept
-    offered = {i["symbol"] for i in _news_holdings(type_label)}
-    chosen = set(st.session_state.get(key) or [])
-    hidden = st.session_state.get("news_hidden", set())
-    st.session_state["news_hidden"] = (hidden - offered) | (offered - chosen)
-
-
-def _news_show_all(type_label: str, show: bool):
-    offered = {i["symbol"] for i in _news_holdings(type_label)}
-    hidden = st.session_state.get("news_hidden", set())
-    st.session_state["news_hidden"] = hidden - offered if show else hidden | offered
-
-
-def news_holdings_picker() -> list:
-    """Choose a type, then the watchlist holdings to price; returns the chosen entries."""
-    # Streamlit forgets a widget's value while its page is hidden, so restore it
-    if "news_type" not in st.session_state:
-        st.session_state["news_type"] = st.session_state.get("_news_type_keep", "All")
-    type_label = st.radio(
-        "Holding type", list(NEWS_HOLDING_TYPES), horizontal=True, key="news_type",
-        on_change=_remember_news_type, label_visibility="collapsed",
-    )
-    items = _news_holdings(type_label)
-    if not items:
-        st.info(f"There are no {type_label if type_label == 'ETFs' else type_label.lower()} in your watchlist. Add them on the My Watchlist page.")
-        return []
-
-    # Options are Yahoo symbols (always unique), displayed as the user's own codes
-    names = {i["symbol"]: label_of(i) for i in items}
-    hidden = st.session_state.get("news_hidden", set())
-    wanted = [symbol for symbol in names if symbol not in hidden]
-    key = f"news_sel_{type_label}"
-    if st.session_state.get(key) != wanted:
-        st.session_state[key] = wanted
-
-    c1, c2, c3 = st.columns([8, 1, 1], vertical_alignment="center")
-    options = dict(
-        options=list(names), format_func=lambda symbol: names.get(symbol, symbol), key=key,
-        on_change=_remember_news_choice, args=(type_label, key), label_visibility="collapsed",
-    )
-    with c1:
-        if hasattr(st, "pills"):  # Streamlit 1.40+
-            st.pills("Show prices for", selection_mode="multi", **options)
-        else:
-            st.multiselect("Show prices for", **options)
-    c2.button("All", key="news_all", on_click=_news_show_all, args=(type_label, True),
-              use_container_width=True)
-    c3.button("None", key="news_none", on_click=_news_show_all, args=(type_label, False),
-              use_container_width=True)
-    return [i for i in items if i["symbol"] in wanted]
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
-def news_quotes():
-    """Latest prices of the watchlist holdings picked on this page."""
-    st.markdown("**My Watchlist prices**")
-    if not st.session_state.watchlist:
-        st.info("Your watchlist is empty. Add a stock, ETF or mutual fund on the My Watchlist page.")
-        return
-    items = news_holdings_picker()
+def news_quotes(items: list):
+    """Latest prices of the stocks, ETFs and funds picked for the news."""
     for start in range(0, len(items), 4):
         cols = st.columns(4)
         for col, item in zip(cols, items[start:start + 4]):
@@ -1472,10 +1491,17 @@ def news_quotes():
 
 def news_page():
     st.subheader("Latest Market News")
-    st.caption("US, Canadian and Korean equity markets, plus AT&T and Cboe Global Markets.")
-    news_quotes()
-    st.divider()
-    news_feed()
+    st.caption(
+        "Choose one or more: whole markets, or any holding in My Watchlist. "
+        "Holdings you choose also show their latest price."
+    )
+    choices = news_choices()
+    picked = news_picker(choices)
+    to_price = [choices[c]["item"] for c in picked if c in choices and choices[c]["item"]]
+    if to_price:
+        news_quotes(to_price)
+        st.divider()
+    news_feed(choices, picked)
 
 
 # ---------- Currency exchange (rates against the Canadian dollar) ----------
