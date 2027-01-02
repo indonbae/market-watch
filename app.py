@@ -1236,6 +1236,15 @@ NEWS_HOLDING_COLOR = "#64748b"  # tag colour for watchlist holdings
 # Single holdings, funds above all, make the news less often than whole markets
 NEWS_HOLDING_MAX_AGE_DAYS = 30
 NEWS_ALL = "All"
+# Exact phrases each fixed topic is searched for on Google News, and the country edition
+NEWS_GOOGLE = {
+    "US": (["Wall Street", "U.S. stocks", "S&P 500"], "US"),
+    "Canada": (["TSX", "Canadian stocks"], "CA"),
+    "Korea": (["KOSPI", "KOSDAQ"], "US"),
+    "AT&T": (["AT&T"], "US"),
+    "Cboe": (["Cboe"], "US"),
+}
+GOOGLE_MAX_STORIES = 20  # per search, most relevant first
 
 
 def _news_time(value):
@@ -1307,13 +1316,7 @@ def fetch_news(tickers: tuple, queries: tuple, max_age_days: int) -> list:
     return items
 
 
-def fetch_topic_news(topic: str) -> list:
-    """Recent headlines for one of NEWS_TOPICS."""
-    src = NEWS_TOPICS[topic]
-    return fetch_news(tuple(src["tickers"]), tuple(src["queries"]), NEWS_MAX_AGE_DAYS)
-
-
-# ---------- News for Canadian mutual funds (TD, Morningstar, Globe and Mail) ----------
+# ---------- Mutual fund news from fund company and investing sites ----------
 # Yahoo has little on Canadian funds, so their news also comes from these sites, through
 # Google News' RSS feed: the sites have no fund feeds and tend to block scripts.
 # SEDAR+ holds filings rather than news and can't be searched this way, so it gets a link.
@@ -1335,10 +1338,30 @@ FUND_COMPANIES = [
     ("AGF", "AGF", ["AGF Investments"]),
     ("Mawer", "MAW", ["Mawer Investment Management"]),
 ]
+# US funds use their own company's website. To add a company: start of the fund's name,
+# tickers to match if Yahoo has no name, website, phrase for the company's general news.
+US_FUND_COMPANIES = [
+    ("Fidelity", ["FBALX"], "fidelity.com", "Fidelity"),
+    ("Janus", ["JANBX"], "janushenderson.com", "Janus Henderson"),
+]
 
 
-def is_canadian_fund(item) -> bool:
-    return bool(item) and item["type"] == "Mutual fund" and item["symbol"].endswith(".TO")
+def us_fund_company(item: dict):
+    """The US_FUND_COMPANIES entry for a US fund, or None."""
+    if item["symbol"].endswith(".TO"):
+        return None
+    name = holding_name(item["symbol"])
+    for entry in US_FUND_COMPANIES:
+        if item["symbol"] in entry[1] or re.match(rf"{entry[0]}\b", name, re.I):
+            return entry
+    return None
+
+
+def has_fund_sites(item) -> bool:
+    """Whether a pick is a mutual fund whose news also comes from fund sites."""
+    return bool(item) and item["type"] == "Mutual fund" and (
+        item["symbol"].endswith(".TO") or us_fund_company(item) is not None
+    )
 
 
 def fund_search_terms(item: dict) -> tuple:
@@ -1348,41 +1371,53 @@ def fund_search_terms(item: dict) -> tuple:
     if name != item["symbol"]:
         # "TD Balanced Growth Fund - I" -> "TD Balanced Growth Fund": stories skip the series
         terms.append(re.split(r"\s+[-–]\s+|\s+(?:Series|Ser|Class)\b|\s*\(", name)[0].strip())
+        # US names end in a share class: "Janus Henderson Balanced T"
+        terms[0] = re.sub(r"\s+[A-Z]\d?$", "", terms[0])
     if not code.startswith("0P") and code not in terms:
         terms.append(code)
+    us = us_fund_company(item)
+    if us:
+        if item["symbol"] not in terms:
+            terms.append(item["symbol"])
+        return terms, [us[3]]
     for start, prefix, phrases in FUND_COMPANIES:
         if re.match(rf"{re.escape(start)}\b", name, re.I) or re.match(rf"{prefix}\d", code):
             return terms, phrases
     return terms, []
 
 
-@st.cache_data(ttl=30 * 60, show_spinner=False)
-def fetch_site_news(phrases: tuple) -> list:
-    """Headlines from FUND_NEWS_SITES containing any of the exact phrases (empty if none)."""
+@st.cache_data(ttl=15 * 60, show_spinner=False)
+def fetch_google_news(phrases: tuple, sites: tuple = (), country: str = "US",
+                      days: int = FUND_NEWS_MAX_AGE_DAYS, extra: str = "") -> list:
+    """Google News headlines containing any of the exact phrases (empty if none).
+
+    `sites` limits the search to those websites; `extra` adds words to narrow it.
+    """
     query = (
-        "(" + " OR ".join(f'"{p}"' for p in phrases) + ") ("
-        + " OR ".join(f"site:{site}" for site in FUND_NEWS_SITES)
-        + f") when:{FUND_NEWS_MAX_AGE_DAYS}d"
+        "(" + " OR ".join(f'"{p}"' for p in phrases) + ")"
+        + (f" {extra}" if extra else "")
+        + (" (" + " OR ".join(f"site:{site}" for site in sites) + ")" if sites else "")
+        + f" when:{days}d"
     )
     try:
         resp = requests.get(
             "https://news.google.com/rss/search",
-            params={"q": query, "hl": "en-CA", "gl": "CA", "ceid": "CA:en"},
+            params={"q": query, "hl": f"en-{country}", "gl": country, "ceid": f"{country}:en"},
             headers={"User-Agent": "Mozilla/5.0"}, timeout=10,
         )
         resp.raise_for_status()
         entries = ET.fromstring(resp.content).findall(".//item")
     except (requests.RequestException, ET.ParseError) as e:
-        print(f"Fund news for {phrases} failed: {e!r}")
+        print(f"Google News for {phrases} failed: {e!r}")
         return []
-    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=FUND_NEWS_MAX_AGE_DAYS)
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
+    domains = {".".join(site.split(".")[-2:]) for site in sites}
     items = []
     for entry in entries:
         source = entry.find("source")
         publisher = (source.text or "").strip() if source is not None else ""
         host = urlparse(source.get("url") or "").hostname if source is not None else None
-        if host and not any(host == d or host.endswith("." + d) for d in
-                            ("td.com", "morningstar.ca", "morningstar.com", "theglobeandmail.com")):
+        if domains and host and not any(host == d or host.endswith("." + d) for d in domains):
             continue
         title = (entry.findtext("title") or "").strip()
         if publisher:
@@ -1393,27 +1428,79 @@ def fetch_site_news(phrases: tuple) -> list:
         })
         if item and (item["time"] is None or item["time"] >= cutoff):
             items.append(item)
+        if len(items) >= GOOGLE_MAX_STORIES:
+            break
     return items
 
 
-def fund_links(items: list):
-    """Links that look each fund up on the fund sites, for what the headlines miss."""
+def fetch_topic_news(topic: str) -> list:
+    """Recent headlines for one of NEWS_TOPICS, from Yahoo Finance and Google News."""
+    src = NEWS_TOPICS[topic]
+    phrases, country = NEWS_GOOGLE[topic]
+    # Company names alone bring up product news, so ask for share-price stories
+    extra = "(stock OR shares)" if topic in NEWS_STOCKS else ""
+    stories = fetch_news(tuple(src["tickers"]), tuple(src["queries"]), NEWS_MAX_AGE_DAYS)
+    stories = stories + fetch_google_news(
+        tuple(phrases), country=country, days=NEWS_MAX_AGE_DAYS, extra=extra
+    )
+    return merge_stories(stories)
+
+
+def merge_stories(stories: list) -> list:
+    """Newest first, without repeated headlines."""
+    unique = {}
+    for it in stories:
+        unique.setdefault(it["title"].lower(), it)
+    return sorted(
+        unique.values(), key=lambda i: i["time"] or pd.Timestamp(0, tz="UTC"), reverse=True
+    )
+
+
+def google_terms(item: dict) -> tuple:
+    """(exact phrases, narrowing words) for a Google search about a watchlist holding."""
+    symbol, kind = item["symbol"], item["type"]
+    if kind == "Mutual fund":
+        return fund_search_terms(item)[0], ""
+    name, ticker = holding_name(symbol), symbol.split(".")[0]
+    # "Apple Inc." -> "Apple": headlines rarely use the legal name
+    short = re.sub(
+        r",?\s+(?:Inc|Incorporated|Corp|Corporation|Company|Co|Ltd|Limited|plc)\.?$", "",
+        name, flags=re.I,
+    )
+    terms = [short] if name != symbol else []
+    # Tickers as short as "T" match anything, so they're only used when there's no name
+    if kind == "ETF" and len(ticker) >= 3 or not terms:
+        terms.append(ticker)
+    return terms, "ETF" if kind == "ETF" else "(stock OR shares)"
+
+
+def lookup_links(items: list):
+    """Links that look each holding up on Google and, for funds, on the fund sites."""
     p = current_palette()
     rows = ""
     for item in items:
-        terms, company = fund_search_terms(item)
+        terms, extra = google_terms(item)
         if not terms:
             continue
         search = " OR ".join(f'"{t}"' for t in terms)
-        sites = [("Morningstar", "morningstar.ca"), ("Globe and Mail", "theglobeandmail.com/investing")]
-        if not company or company[0].startswith("TD "):
-            sites.insert(0, ("TD", "td.com"))
-        links = [(n, f"https://www.google.com/search?q={quote_plus(f'{search} site:{d}')}")
-                 for n, d in sites]
-        links.append(("SEDAR+ filings", "https://www.sedarplus.ca/"))
+        sites = []
+        if has_fund_sites(item):
+            company, us = fund_search_terms(item)[1], us_fund_company(item)
+            if us:
+                sites = [(us[3], us[2])]
+            else:
+                sites = [("Morningstar", "morningstar.ca"),
+                         ("Globe and Mail", "theglobeandmail.com/investing")]
+                if not company or company[0].startswith("TD "):
+                    sites.insert(0, ("TD", "td.com"))
+        google = "https://www.google.com/search?q="
+        links = [("Google", google + quote_plus(f"({search}) {extra}".strip()))]
+        links += [(n, google + quote_plus(f"({search}) site:{d}")) for n, d in sites]
+        if sites and item["symbol"].endswith(".TO"):
+            links.append(("SEDAR+ filings", "https://www.sedarplus.ca/"))
         rows += (
             f"<div style='font-size:0.85rem;color:{p['muted']};padding:2px 0'>"
-            f"<b>{html.escape(terms[-1])}</b> · look up on "
+            f"<b>{html.escape(label_of(item))}</b> · look up on "
             + " · ".join(
                 f"<a href='{html.escape(u, quote=True)}' target='_blank' rel='noopener'>{n}</a>"
                 for n, u in links
@@ -1538,12 +1625,21 @@ def _choice_news(choice: str, item) -> list:
     query = name if name != symbol else label_of(item)
     queries = () if query.startswith("0P") else (query,)
     stories = fetch_news((symbol,), queries, NEWS_HOLDING_MAX_AGE_DAYS)
-    if is_canadian_fund(item):
+    if has_fund_sites(item):
+        us = us_fund_company(item)
+        sites, country = ((us[2],), "US") if us else (tuple(FUND_NEWS_SITES), "CA")
         # Separate searches, so company news (shared by its funds) is only fetched once
         for phrases in fund_search_terms(item):
             if phrases:
-                stories = stories + fetch_site_news(tuple(phrases))
-    return stories
+                stories = stories + fetch_google_news(tuple(phrases), sites, country)
+    # And all of Google News; funds make headlines less often, so look back further
+    terms, extra = google_terms(item)
+    if terms:
+        stories = stories + fetch_google_news(
+            tuple(terms), country="CA" if symbol.endswith(".TO") else "US", extra=extra,
+            days=FUND_NEWS_MAX_AGE_DAYS if item["type"] == "Mutual fund" else NEWS_HOLDING_MAX_AGE_DAYS,
+        )
+    return merge_stories(stories)
 
 
 @st.fragment(run_every=NEWS_REFRESH_SECONDS)
@@ -1567,23 +1663,29 @@ def news_feed(choices: dict, picked: list):
                 merged[key] = {**it, "topics": [name]}
             elif name not in merged[key]["topics"]:
                 merged[key]["topics"].append(name)
-    items = sorted(
-        merged.values(), key=lambda i: i["time"] or pd.Timestamp(0, tz="UTC"), reverse=True
-    )[:NEWS_SHOW]
+    # Newest stories win, but every pick keeps a few places: otherwise the constant market
+    # and AT&T news would push out a fund whose latest story is a few weeks old
+    share = max(1, NEWS_SHOW // (2 * len(wanted)))
+    kept = {it["title"].lower() for stories in found for it in stories[:share]}
+    newest = merge_stories(list(merged.values()))
+    for it in newest:
+        if len(kept) >= NEWS_SHOW:
+            break
+        kept.add(it["title"].lower())
+    items = [it for it in newest if it["title"].lower() in kept]
 
     empty = [choices[c]["name"] for c, stories in zip(wanted, found) if not stories]
     if NEWS_ALL not in picked and empty:
         st.info("No recent headlines found for " + ", ".join(empty) + ".")
     elif not items:
-        st.info("No headlines available right now. Yahoo Finance may be busy; this retries automatically.")
+        st.info("No headlines available right now. The news services may be busy; this retries automatically.")
     if items:
         news_list(items)
     st.caption(
         f"Last updated {dt.datetime.now():%Y-%m-%d %H:%M:%S} · refreshes every "
-        f"{NEWS_REFRESH_SECONDS // 60} min · headlines via Yahoo Finance from the past "
-        f"{NEWS_MAX_AGE_DAYS} days ({NEWS_HOLDING_MAX_AGE_DAYS} for watchlist holdings) · "
-        f"Canadian mutual funds also use TD, Morningstar and The Globe and Mail via Google News, "
-        f"past {FUND_NEWS_MAX_AGE_DAYS} days · "
+        f"{NEWS_REFRESH_SECONDS // 60} min · headlines via Yahoo Finance and Google News from the "
+        f"past {NEWS_MAX_AGE_DAYS} days ({NEWS_HOLDING_MAX_AGE_DAYS} for watchlist holdings, up to "
+        f"{FUND_NEWS_MAX_AGE_DAYS} for mutual funds) · "
         f"“NEW” = published in the last {BREAKING_MINUTES} min"
     )
 
@@ -1622,7 +1724,7 @@ def news_page():
     to_price = [choices[c]["item"] for c in picked if c in choices and choices[c]["item"]]
     if to_price:
         news_quotes(to_price)
-        fund_links([i for i in to_price if is_canadian_fund(i)])
+        lookup_links(to_price)
         st.divider()
     news_feed(choices, picked)
 
